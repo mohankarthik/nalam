@@ -20,6 +20,7 @@ import io
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -30,6 +31,8 @@ import pytest
 from pypdf import PdfReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 os.environ.setdefault("NALAM_SETTINGS_FILE", str(REPO_ROOT / "data" / "settings.example.json"))
 os.environ.setdefault("NALAM_PEOPLE_FILE", str(REPO_ROOT / "data" / "people.example.json"))
 
@@ -110,15 +113,29 @@ def build_cbc_pdf_bytes() -> bytes:
 
 
 def prompt_schema_sha256() -> str:
-    """Hash the lab extraction config and Q&A prompt/tool schemas."""
+    """Hash the lab extraction config and Q&A / advisory / voice-routing schemas."""
     lab_cfg = json.loads(LAB_CONFIG_PATH.read_text(encoding="utf-8"))
     payload = {
         "lab_config": lab_cfg,
         "qa_system_prompt": qa.SYSTEM_PROMPT,
+        "qa_advisory_system_prompt": qa.ADVISORY_SYSTEM_PROMPT,
         "qa_tools": qa.TOOLS,
+        "bot_spoken_advise_pattern": bot._SPOKEN_ADVISE_RE.pattern,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _classify_qa_request(req: dict[str, Any]) -> str:
+    """Classify a nalam_qa request as 'qa', 'voice_qa', or 'advise'."""
+    messages = req.get("messages") or []
+    system_text = str(messages[0].get("content") or "") if len(messages) > 0 else ""
+    user_text = str(messages[1].get("content") or "") if len(messages) > 1 else ""
+    if "PREPARE for a medical appointment" in system_text:
+        return "advise"
+    if "Alice Example's latest hemoglobin" in user_text:
+        return "voice_qa"
+    return "qa"
 
 
 class _UnixJsonServer:
@@ -204,10 +221,28 @@ class _FakeChatBridge:
 
     def __init__(self, sock_path: Path, pdf_bytes: bytes) -> None:
         self.pdf_bytes = pdf_bytes
-        self.events_delivered = False
+        self.pending_events: list[dict[str, Any]] = [
+            {
+                "seq": 1,
+                "type": "message",
+                "text": "Alice | Reports | 2026-04-01 | CBC Panel",
+                "attachments": [
+                    {
+                        "attachment_id": "att-cbc-1",
+                        "filename": "cbc.pdf",
+                        "mime_type": "application/pdf",
+                    }
+                ],
+            }
+        ]
         self.sent_messages: list[tuple[str, str]] = []
         self.acked_events: list[tuple[str, int]] = []
+        self._lock = threading.Lock()
         self._server = _UnixJsonServer(sock_path, self._handle)
+
+    def enqueue_event(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            self.pending_events.append(event)
 
     def _handle(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
@@ -216,26 +251,13 @@ class _FakeChatBridge:
         if op == "register_channel":
             return {"ok": True}
         if op == "pull_events":
-            if self.events_delivered:
-                return {"ok": True, "events": []}
-            self.events_delivered = True
-            return {
-                "ok": True,
-                "events": [
-                    {
-                        "seq": 1,
-                        "type": "message",
-                        "text": "Alice | Reports | 2026-04-01 | CBC Panel",
-                        "attachments": [
-                            {
-                                "attachment_id": "att-cbc-1",
-                                "filename": "cbc.pdf",
-                                "mime_type": "application/pdf",
-                            }
-                        ],
-                    }
-                ],
-            }
+            after_seq = int(req.get("after_seq") or 0)
+            with self._lock:
+                deliver = [e for e in self.pending_events if int(e.get("seq", 0)) > after_seq]
+                self.pending_events = [
+                    e for e in self.pending_events if int(e.get("seq", 0)) <= after_seq
+                ]
+            return {"ok": True, "events": deliver}
         if op == "fetch_attachment":
             return {
                 "ok": True,
@@ -431,9 +453,46 @@ def _run_pipeline(tmp_path: Path, llm_socket_path: Optional[Path]) -> tuple[_Fak
 
         # Step (c): QA tool loop queries health.db via llm.sock and returns answer + citation.
         reply = qa.answer_question("What are Alice's hemoglobin and platelet count?")
+
+        # Step (d1): Voice Q&A routed through TelegramDocBot.run_once() over chat.sock.
+        msg_idx = len(chat_bridge.sent_messages)
+        chat_bridge.enqueue_event(
+            {
+                "seq": 2,
+                "type": "message",
+                "source": "voice",
+                "voice_transcript": "What is Alice Example's latest hemoglobin and platelet count?",
+                "text": "What is Alice Example's latest hemoglobin and platelet count?",
+                "attachments": [],
+            }
+        )
+        assert doc_bot.run_once() == 0
+        assert ("medical", 2) in chat_bridge.acked_events
+        voice_qa_msgs = chat_bridge.sent_messages[msg_idx:]
+        assert voice_qa_msgs and all(ch == "medical" for ch, _ in voice_qa_msgs)
+        voice_qa_reply = "\n".join(text for _, text in voice_qa_msgs)
+
+        # Step (d2): Spoken Advise routed through TelegramDocBot.run_once() over chat.sock.
+        msg_idx = len(chat_bridge.sent_messages)
+        chat_bridge.enqueue_event(
+            {
+                "seq": 3,
+                "type": "message",
+                "source": "voice",
+                "voice_transcript": "Advise. Alice Example prepare for a hematology follow-up",
+                "text": "Advise. Alice Example prepare for a hematology follow-up",
+                "attachments": [],
+            }
+        )
+        assert doc_bot.run_once() == 0
+        assert ("medical", 3) in chat_bridge.acked_events
+        advise_msgs = chat_bridge.sent_messages[msg_idx:]
+        assert advise_msgs and all(ch == "medical" for ch, _ in advise_msgs)
+        advise_reply = "\n".join(text for _, text in advise_msgs)
+
         chat_bridge._server.assert_no_errors()
 
-    # Step (d): Verify ground truth in health.db and QA reply.
+    # Step (e): Verify ground truth in health.db, typed Q&A, voice Q&A, and spoken advise.
     hb_name, hb_unit, plt_name, plt_unit, plt_factor = _ground_truth_expectations()
     con = orig_connect(str(db_path))
     try:
@@ -483,6 +542,28 @@ def _run_pipeline(tmp_path: Path, llm_socket_path: Optional[Path]) -> tuple[_Fak
     assert "/ul" in reply.lower()
     assert "x10^3" not in reply.lower()
     assert "/documents/77/details" in reply
+
+    assert "13.4" in voice_qa_reply
+    assert any(tok in voice_qa_reply for tok in ("215000", "215,000", "2,15,000"))
+    assert "/ul" in voice_qa_reply.lower()
+    assert "x10^3" not in voice_qa_reply.lower()
+    assert "/documents/77/details" in voice_qa_reply
+
+    assert "Appointment prep for Alice Example" in advise_reply
+    assert "Reasoning over records, not medical advice." in advise_reply
+    assert "13.4" in advise_reply or any(
+        tok in advise_reply for tok in ("215000", "215,000", "2,15,000")
+    )
+    assert "/documents/77/details" in advise_reply
+    assert "[unverified]" not in advise_reply
+    assert "removed — not found in" not in advise_reply
+
+    qa_log_entries = [
+        json.loads(line)
+        for line in (state_dir / "qa_log.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [entry["intent"] for entry in qa_log_entries] == ["factual", "factual", "advisory"]
     return chat_bridge, reply
 
 
@@ -496,7 +577,11 @@ def test_e2e_pipeline_offline(tmp_path: Path) -> None:
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     assert fixture["prompt_schema_sha256"] == prompt_schema_sha256()
 
-    qa_turns = list(fixture["qa_turns"])
+    turns_by_kind = {
+        "qa": list(fixture["qa_turns"]),
+        "voice_qa": list(fixture["voice_qa_turns"]),
+        "advise": list(fixture["advise_turns"]),
+    }
     callers: list[Any] = []
     llm_sock = tmp_path / "llm.sock"
 
@@ -514,11 +599,14 @@ def test_e2e_pipeline_offline(tmp_path: Path) -> None:
                 "meta": {"model": fixture["recorded_models"]["lab"]},
             }
         if title == "nalam_qa" or "tools" in req:
-            turn = qa_turns.pop(0)
+            kind = _classify_qa_request(req)
+            queue = turns_by_kind[kind]
+            assert queue, f"No remaining recorded turns for {kind!r}"
+            turn = queue.pop(0)
             return {
                 "ok": True,
                 "turn": turn["turn"],
-                "meta": turn.get("meta") or {"model": fixture["recorded_models"]["qa"]},
+                "meta": turn.get("meta") or {"model": fixture["recorded_models"][kind]},
             }
         return {"ok": False, "error": f"unexpected llm request: {title!r}"}
 
@@ -529,7 +617,7 @@ def test_e2e_pipeline_offline(tmp_path: Path) -> None:
     finally:
         srv.close()
 
-    assert qa_turns == []
+    assert all(not remaining for remaining in turns_by_kind.values())
     assert callers and all(c == "e2e-test" for c in callers)
 
 
@@ -554,7 +642,11 @@ def _record_llm() -> None:
     live_client = LLMClient(socket_path=live_sock)
     recorded_models: dict[str, str] = {}
     lab_extract_text: Optional[str] = None
-    qa_turns: list[dict[str, Any]] = []
+    turns_by_kind: dict[str, list[dict[str, Any]]] = {
+        "qa": [],
+        "voice_qa": [],
+        "advise": [],
+    }
 
     with tempfile.TemporaryDirectory(prefix="nalam-e2e-record-") as td:
         tmp_path = Path(td)
@@ -580,12 +672,13 @@ def _record_llm() -> None:
                 lab_extract_text = str(resp["text"])
                 recorded_models["lab"] = str(meta.get("model") or req.get("family") or "unknown")
             elif title == "nalam_qa":
+                kind = _classify_qa_request(req)
                 if len(req.get("messages") or []) <= 2:
-                    # Fresh tool loop start (or fallback retry): reset recorded turns.
-                    qa_turns.clear()
-                qa_turns.append({"turn": resp["turn"], "meta": meta})
+                    # Fresh tool loop start (or fallback retry): reset recorded turns for kind.
+                    turns_by_kind[kind].clear()
+                turns_by_kind[kind].append({"turn": resp["turn"], "meta": meta})
                 if (resp.get("turn") or {}).get("type") == "final":
-                    recorded_models["qa"] = str(meta.get("model") or req.get("family") or "unknown")
+                    recorded_models[kind] = str(meta.get("model") or req.get("family") or "unknown")
             return resp
 
         srv = _UnixJsonServer(proxy_sock, proxy_handler)
@@ -595,20 +688,26 @@ def _record_llm() -> None:
         finally:
             srv.close()
 
-    if not lab_extract_text or not qa_turns:
-        raise RuntimeError("Failed to record both lab extraction and QA turns")
+    if not lab_extract_text or not all(turns_by_kind.values()):
+        counts = {k: len(v) for k, v in turns_by_kind.items()}
+        raise RuntimeError(
+            f"Failed to record all turns (lab={bool(lab_extract_text)}, counts={counts})"
+        )
 
     fixture = {
         "prompt_schema_sha256": prompt_schema_sha256(),
         "recorded_models": recorded_models,
         "lab_extract_text": lab_extract_text,
-        "qa_turns": qa_turns,
+        "qa_turns": turns_by_kind["qa"],
+        "voice_qa_turns": turns_by_kind["voice_qa"],
+        "advise_turns": turns_by_kind["advise"],
     }
     FIXTURE_PATH.parent.mkdir(parents=True, exist_ok=True)
     FIXTURE_PATH.write_text(
         json.dumps(fixture, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    print(f"Wrote {FIXTURE_PATH} (models={recorded_models}, qa_turns={len(qa_turns)})")
+    counts = {k: len(v) for k, v in turns_by_kind.items()}
+    print(f"Wrote {FIXTURE_PATH} (models={recorded_models}, counts={counts})")
 
 
 def main() -> int:

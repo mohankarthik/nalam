@@ -1,8 +1,10 @@
 {
-  "prompt_schema_sha256": "dc68aec991916132b28e6d21381ee6a684a0eb377ad6ddd6d51478d4eb267e4d",
+  "prompt_schema_sha256": "8712d619e1c761a65ee0c0c403e73b0c205021dd67830671bcb7cc1529bcf286",
   "recorded_models": {
     "lab": "gemini-4-hydrogen-high",
-    "qa": "gemini-4-hydrogen-high"
+    "qa": "gemini-4-hydrogen-high",
+    "voice_qa": "gemini-4-hydrogen-high",
+    "advise": "gemini-4-hydrogen-high"
   },
   "lab_extract_text": "```json\n{\n  \"patient\": {\n    \"name\": \"Alice Example\",\n    \"age\": \"34 Years\",\n    \"sex\": \"Female\",\n    \"collected_at\": \"2026-04-01\",\n    \"lab\": \"\"\n  },\n  \"results\": [\n    {\n      \"section\": \"COMPLETE BLOOD COUNT\",\n      \"name\": \"Hemoglobin\",\n      \"value\": \"13.4\",\n      \"unit\": \"g/dL\",\n      \"reference_range\": \"12.0 - 15.5\",\n      \"method\": \"\"\n    },\n    {\n      \"section\": \"COMPLETE BLOOD COUNT\",\n      \"name\": \"Platelet Count\",\n      \"value\": \"215\",\n      \"unit\": \"x10^3/uL\",\n      \"reference_range\": \"150 - 400\",\n      \"method\": \"\"\n    }\n  ]\n}\n```\n",
   "qa_turns": [
@@ -24,13 +26,13 @@
         "served_by": [],
         "fell_back": false,
         "skipped": {},
-        "session_id": "fb73cfc8-49c3-4cd9-8e41-359a32c2b3ca"
+        "session_id": "1e44925d-cf49-4a3f-9dd0-35d16d2e7db5"
       }
     },
     {
       "turn": {
         "type": "final",
-        "content": "From Alice's lab results dated 2026-04-01:\nHaemoglobin: 13.4 g/dL (reference range 12.0 to 15.5 g/dL)\nPlatelet Count: 215000 /uL (reference range 150000 to 400000 /uL)"
+        "content": "From 2026-04-01:\nHaemoglobin: 13.4 g/dL (reference range 12.0 to 15.5 g/dL)\nPlatelet Count: 215000 /uL (reference range 150000 to 400000 /uL)"
       },
       "meta": {
         "family": "gemini",
@@ -39,7 +41,103 @@
         "served_by": [],
         "fell_back": false,
         "skipped": {},
-        "session_id": "295a7977-5cf7-4224-81ab-37f693d57147"
+        "session_id": "7ba31530-148b-4220-abb9-3414af1db335"
+      }
+    }
+  ],
+  "voice_qa_turns": [
+    {
+      "turn": {
+        "type": "tool_calls",
+        "calls": [
+          {
+            "id": "call_1",
+            "name": "get_observations",
+            "arguments": {}
+          }
+        ]
+      },
+      "meta": {
+        "family": "gemini",
+        "runtime": "antigravity",
+        "model": "gemini-4-hydrogen-high",
+        "served_by": [],
+        "fell_back": false,
+        "skipped": {},
+        "session_id": "fae7589d-2349-4372-babe-e418d4e08616"
+      }
+    },
+    {
+      "turn": {
+        "type": "final",
+        "content": "Alice Example's latest results from 2026-04-01 show a Haemoglobin of 13.4 g/dL (reference range 12.0 to 15.5 g/dL) and a Platelet Count of 215000 /uL (reference range 150000 to 400000 /uL)."
+      },
+      "meta": {
+        "family": "gemini",
+        "runtime": "antigravity",
+        "model": "gemini-4-hydrogen-high",
+        "served_by": [],
+        "fell_back": false,
+        "skipped": {},
+        "session_id": "ba0fa625-1ebb-4756-b7c8-37386132224e"
+      }
+    }
+  ],
+  "advise_turns": [
+    {
+      "turn": {
+        "type": "tool_calls",
+        "calls": [
+          {
+            "id": "call_1",
+            "name": "list_medications",
+            "arguments": {}
+          },
+          {
+            "id": "call_2",
+            "name": "get_medication_history",
+            "arguments": {}
+          },
+          {
+            "id": "call_3",
+            "name": "get_observations",
+            "arguments": {}
+          },
+          {
+            "id": "call_4",
+            "name": "get_encounters",
+            "arguments": {}
+          },
+          {
+            "id": "call_5",
+            "name": "get_radiology",
+            "arguments": {}
+          }
+        ]
+      },
+      "meta": {
+        "family": "gemini",
+        "runtime": "antigravity",
+        "model": "gemini-4-hydrogen-high",
+        "served_by": [],
+        "fell_back": false,
+        "skipped": {},
+        "session_id": "c077b8e6-ffb8-491d-98e0-6bfad3f76b25"
+      }
+    },
+    {
+      "turn": {
+        "type": "final",
+        "content": "1. Questions to ask the doctor\n- Your records show a Haemoglobin result of 13.4 g/dL on 2026-04-01 (reference range 12.0 to 15.5 g/dL): ask the doctor how this fits into Alice Example's hematology follow-up and whether an updated check is needed.\n- Your records show a Platelet Count of 215000 /uL on 2026-04-01 (reference range 150000 to 400000 /uL): ask the doctor whether any repeat testing or monitoring is planned.\n- No current medications, medication history, hospital encounters, or imaging reports appeared in the fetched records: ask the doctor whether there are any outside results or medicines to bring or confirm at the appointment.\n\n2. Suggested reading / things to look up\n- Read about what Haemoglobin and Platelet Count lab tests measure so you feel ready to discuss the 2026-04-01 results.\n- Ask whether any repeat Haemoglobin or Platelet Count testing is needed for this follow-up.\n\n3. What this means\n- Haemoglobin: A protein in red blood cells that carries oxygen around the body (recorded at 13.4 g/dL on 2026-04-01, within the listed reference range of 12.0 to 15.5 g/dL).\n- Platelet Count: A measure of blood cells called platelets that help the blood clot (recorded at 215000 /uL on 2026-04-01, within the listed reference range of 150000 to 400000 /uL)."
+      },
+      "meta": {
+        "family": "gemini",
+        "runtime": "antigravity",
+        "model": "gemini-4-hydrogen-high",
+        "served_by": [],
+        "fell_back": false,
+        "skipped": {},
+        "session_id": "a574323d-3f15-44c3-b08b-33d3548bad04"
       }
     }
   ]
