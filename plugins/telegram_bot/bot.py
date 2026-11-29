@@ -77,7 +77,11 @@ _MIME_TO_EXT = {
     "image/png": ".png",
 }
 
-_SPOKEN_ADVISE_RE = re.compile(r"^advise\b[:,]?\s+(.+)", re.I | re.S)
+_SPOKEN_ADVISE_RE = re.compile(r"^advise\b(?:$|[\s,:.;!?\u2026\u2013\u2014-]+(.*))", re.I | re.S)
+_ADVISE_USAGE = (
+    "Usage: /advise <person> <what to prepare for> -- e.g. "
+    "/advise Dad prepare for the cardiology follow-up."
+)
 
 
 def _load_specialties() -> tuple[dict[str, str], str]:
@@ -301,6 +305,9 @@ class TelegramDocBot:
         )
 
     def _run_advise(self, prompt: str) -> None:
+        if not prompt:
+            self.send_message(_ADVISE_USAGE)
+            return
         try:
             answer = qa.advise(prompt)
         except Exception as e:
@@ -317,6 +324,8 @@ class TelegramDocBot:
             or payload.get("text")
             or event.get("caption")
             or payload.get("caption")
+            or event.get("voice_transcript")
+            or payload.get("voice_transcript")
             or ""
         ).strip()
         is_voice = event.get("source") == "voice" or payload.get("source") == "voice"
@@ -328,6 +337,13 @@ class TelegramDocBot:
             return False
 
         if not attachments:
+            if is_voice and not raw_text:
+                self.send_message(
+                    "Could not hear any speech in that voice note — "
+                    "please try again or type your question."
+                )
+                return False
+
             cmd = raw_text.lower().split("@")[0]
             if cmd in ("/start", "/help"):
                 tag_map, _ = _load_specialties()
@@ -342,12 +358,6 @@ class TelegramDocBot:
             first_token = raw_text.split(maxsplit=1)[0] if raw_text else ""
             if first_token.lower().split("@")[0] == "/advise":
                 remainder = raw_text[len(first_token) :].strip()
-                if not remainder:
-                    self.send_message(
-                        "Usage: /advise <person> <what to prepare for> -- e.g. "
-                        "/advise Dad prepare for the cardiology follow-up."
-                    )
-                    return False
                 self._run_advise(remainder)
                 return False
 
@@ -358,7 +368,7 @@ class TelegramDocBot:
                 if is_voice:
                     spoken_advise = _SPOKEN_ADVISE_RE.match(raw_text)
                     if spoken_advise:
-                        self._run_advise(spoken_advise.group(1).strip())
+                        self._run_advise((spoken_advise.group(1) or "").strip())
                         return False
                 try:
                     answer = qa.answer_question(raw_text)
