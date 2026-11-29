@@ -45,6 +45,7 @@ import datetime
 import json
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from src import extract_queue, qa
@@ -75,6 +76,8 @@ _MIME_TO_EXT = {
     "image/jpg": ".jpg",
     "image/png": ".png",
 }
+
+_SPOKEN_ADVISE_RE = re.compile(r"^advise\b[:,]?\s+(.+)", re.I | re.S)
 
 
 def _load_specialties() -> tuple[dict[str, str], str]:
@@ -289,12 +292,21 @@ class TelegramDocBot:
             "Example: Dad | Reports | 2026-07-10\n\n"
             f"Names: {', '.join(names)}\n"
             f"Types: {', '.join(types)} (omit to file directly under the person)\n\n"
-            'Or just ask a question, e.g. "What\'s Dad on for BP?" or '
+            'Or just ask a question (text or voice note), e.g. "What\'s Dad on for BP?" or '
             '"Mom\'s latest HbA1c" -- name the person, it answers from health.db.\n'
             "Or /advise <person> <what to prepare for> -- drafts questions to ask a "
             "doctor, suggested reading and plain-language notes from that person's "
-            "records (reasoning, not medical advice)."
+            "records (reasoning, not medical advice). In a voice note, start with "
+            '"Advise <person> ..." or caption the voice note with /advise.'
         )
+
+    def _run_advise(self, prompt: str) -> None:
+        try:
+            answer = qa.advise(prompt)
+        except Exception as e:
+            logger.error(f"Advisory failed: {e}", exc_info=True)
+            answer = f"✗ Could not put that together: {e}"
+        self.send_message(answer)
 
     # --- Event handling ------------------------------------------------------
     def process_event(self, event: dict[str, Any]) -> bool:
@@ -307,6 +319,7 @@ class TelegramDocBot:
             or payload.get("caption")
             or ""
         ).strip()
+        is_voice = event.get("source") == "voice" or payload.get("source") == "voice"
         attachments = event.get("attachments") or payload.get("attachments") or []
         attachment_error = event.get("attachment_error") or payload.get("attachment_error")
 
@@ -322,9 +335,10 @@ class TelegramDocBot:
                 return False
 
             # /advise <person> <what to prepare for> -- the grounded advisory/synthesis
-            # path (src/qa.advise), distinct from a bare factual question below. Reached
-            # ONLY by this explicit command, so the factual path is never widened by a
-            # phrase heuristic misfiring.
+            # path (src/qa.advise), distinct from a bare factual question below. For
+            # typed messages, reached ONLY by this explicit command so the factual path
+            # is never widened by a phrase heuristic misfiring; for transcribed voice
+            # notes (is_voice=True), also accepts leading "Advise ...".
             first_token = raw_text.split(maxsplit=1)[0] if raw_text else ""
             if first_token.lower().split("@")[0] == "/advise":
                 remainder = raw_text[len(first_token) :].strip()
@@ -334,18 +348,18 @@ class TelegramDocBot:
                         "/advise Dad prepare for the cardiology follow-up."
                     )
                     return False
-                try:
-                    answer = qa.advise(remainder)
-                except Exception as e:
-                    logger.error(f"Advisory failed: {e}", exc_info=True)
-                    answer = f"✗ Could not put that together: {e}"
-                self.send_message(answer)
+                self._run_advise(remainder)
                 return False
 
             # No attachment -> not an ingest. Plain text that isn't a slash
             # command is a question, e.g. "Dad's latest HbA1c" -- answer it
             # over health.db instead of staying silent.
             if raw_text and not raw_text.startswith("/"):
+                if is_voice:
+                    spoken_advise = _SPOKEN_ADVISE_RE.match(raw_text)
+                    if spoken_advise:
+                        self._run_advise(spoken_advise.group(1).strip())
+                        return False
                 try:
                     answer = qa.answer_question(raw_text)
                 except Exception as e:
