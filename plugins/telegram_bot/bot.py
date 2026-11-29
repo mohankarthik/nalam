@@ -77,7 +77,7 @@ _MIME_TO_EXT = {
     "image/png": ".png",
 }
 
-_SPOKEN_ADVISE_RE = re.compile(r"^advise\b(?:$|[\s,:.;!?\u2026\u2013\u2014-]+(.*))", re.I | re.S)
+_SPOKEN_ADVISE_RE = re.compile(r"^advi[sc]e\b(?:$|[\s,:.;!?\u2026\u2013\u2014-]+(.*))", re.I | re.S)
 _ADVISE_USAGE = (
     "Usage: /advise <person> <what to prepare for> -- e.g. "
     "/advise Dad prepare for the cardiology follow-up."
@@ -319,15 +319,25 @@ class TelegramDocBot:
     def process_event(self, event: dict[str, Any]) -> bool:
         """Handle one pre-authorized bridge message event. Returns True if a document was filed."""
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-        raw_text = str(
-            event.get("text")
-            or payload.get("text")
-            or event.get("caption")
-            or payload.get("caption")
-            or event.get("voice_transcript")
-            or payload.get("voice_transcript")
-            or ""
+        has_explicit_transcript = (
+            "voice_transcript" in event and event["voice_transcript"] is not None
+        ) or ("voice_transcript" in payload and payload["voice_transcript"] is not None)
+        transcript_val = str(
+            event["voice_transcript"]
+            if "voice_transcript" in event and event["voice_transcript"] is not None
+            else (payload.get("voice_transcript") if has_explicit_transcript else "")
         ).strip()
+        text_val = str(event.get("text") or "").strip() or str(payload.get("text") or "").strip()
+        caption_val = (
+            str(event.get("caption") or "").strip() or str(payload.get("caption") or "").strip()
+        )
+        if text_val:
+            raw_text = text_val
+        elif caption_val and transcript_val:
+            raw_text = f"{caption_val}\n\n{transcript_val}"
+        else:
+            raw_text = caption_val or transcript_val
+
         is_voice = event.get("source") == "voice" or payload.get("source") == "voice"
         attachments = event.get("attachments") or payload.get("attachments") or []
         attachment_error = event.get("attachment_error") or payload.get("attachment_error")
@@ -336,15 +346,16 @@ class TelegramDocBot:
             self.send_message(f"✗ Attachment could not be retrieved: {attachment_error}")
             return False
 
-        if not attachments:
-            if is_voice and not raw_text:
+        if is_voice or not attachments:
+            if is_voice and (not raw_text or (has_explicit_transcript and not transcript_val)):
                 self.send_message(
                     "Could not hear any speech in that voice note — "
                     "please try again or type your question."
                 )
                 return False
 
-            cmd = raw_text.lower().split("@")[0]
+            first_token = raw_text.split(maxsplit=1)[0] if raw_text else ""
+            cmd = first_token.lower().split("@")[0]
             if cmd in ("/start", "/help"):
                 tag_map, _ = _load_specialties()
                 self.send_message(self._help_text(tag_map))
@@ -354,15 +365,14 @@ class TelegramDocBot:
             # path (src/qa.advise), distinct from a bare factual question below. For
             # typed messages, reached ONLY by this explicit command so the factual path
             # is never widened by a phrase heuristic misfiring; for transcribed voice
-            # notes (is_voice=True), also accepts leading "Advise ...".
-            first_token = raw_text.split(maxsplit=1)[0] if raw_text else ""
-            if first_token.lower().split("@")[0] == "/advise":
+            # notes (is_voice=True), also accepts leading "Advise ..." / "Advice ...".
+            if cmd == "/advise":
                 remainder = raw_text[len(first_token) :].strip()
                 self._run_advise(remainder)
                 return False
 
-            # No attachment -> not an ingest. Plain text that isn't a slash
-            # command is a question, e.g. "Dad's latest HbA1c" -- answer it
+            # No attachment (or voice note) -> not an ingest. Plain text that isn't
+            # a slash command is a question, e.g. "Dad's latest HbA1c" -- answer it
             # over health.db instead of staying silent.
             if raw_text and not raw_text.startswith("/"):
                 if is_voice:

@@ -555,6 +555,14 @@ class TestVoiceNoteRouting:
                 "Advise\u2014Dad prepare for cardiology",
                 "Dad prepare for cardiology",
             ),
+            (
+                "Advice Dad prepare for cardiology",
+                "Dad prepare for cardiology",
+            ),
+            (
+                "advice: Mom prepare for labs",
+                "Mom prepare for labs",
+            ),
         ],
     )
     def test_spoken_advise_with_voice_source_routes_to_advise(
@@ -709,6 +717,150 @@ class TestVoiceNoteRouting:
                 "please try again or type your question.",
             )
         ]
+
+    @pytest.mark.parametrize(
+        ("text", "caption", "transcript"),
+        [
+            ("", "/advise", ""),
+            ("/advise", "", "   "),
+            ("", "/advise Dad", "   "),
+            ("/advise Dad", "", ""),
+        ],
+    )
+    def test_captioned_advise_with_blank_voice_transcript_returns_empty_speech(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        text: str,
+        caption: str,
+        transcript: str,
+    ) -> None:
+        chat = _FakeChatClient()
+        instance, _, _ = _make_bot(tmp_path, monkeypatch, chat)
+        called: list[str] = []
+        monkeypatch.setattr(bot.qa, "advise", lambda q: called.append("advise") or "")
+        monkeypatch.setattr(bot.qa, "answer_question", lambda q: called.append("qa") or "")
+
+        event = {
+            "seq": 20,
+            "type": "message",
+            "payload": {
+                "text": text,
+                "caption": caption,
+                "source": "voice",
+                "voice_transcript": transcript,
+            },
+            "attachments": [],
+        }
+        assert instance.process_event(event) is False
+        assert called == []
+        assert chat.sent == [
+            (
+                "medical",
+                "Could not hear any speech in that voice note — "
+                "please try again or type your question.",
+            )
+        ]
+
+    def test_whitespace_only_text_falls_back_to_voice_transcript(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chat = _FakeChatClient()
+        instance, _, _ = _make_bot(tmp_path, monkeypatch, chat)
+        seen: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            bot.qa, "answer_question", lambda q: seen.append(("qa", q)) or f"QA:{q}"
+        )
+
+        event = {
+            "seq": 21,
+            "type": "message",
+            "payload": {
+                "text": "   ",
+                "source": "voice",
+                "voice_transcript": "What's Dad's latest creatinine?",
+            },
+        }
+        assert instance.process_event(event) is False
+        assert seen == [("qa", "What's Dad's latest creatinine?")]
+        assert chat.sent == [("medical", "QA:What's Dad's latest creatinine?")]
+
+    def test_split_caption_advise_and_voice_transcript_without_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chat = _FakeChatClient()
+        instance, _, _ = _make_bot(tmp_path, monkeypatch, chat)
+        seen: list[tuple[str, str]] = []
+        monkeypatch.setattr(bot.qa, "advise", lambda q: seen.append(("advise", q)) or f"ADVICE:{q}")
+        monkeypatch.setattr(
+            bot.qa, "answer_question", lambda q: seen.append(("qa", q)) or f"QA:{q}"
+        )
+
+        event = {
+            "seq": 22,
+            "type": "message",
+            "payload": {
+                "caption": "/advise",
+                "source": "voice",
+                "voice_transcript": "Dad prepare for cardiology",
+            },
+        }
+        assert instance.process_event(event) is False
+        assert seen == [("advise", "Dad prepare for cardiology")]
+        assert chat.sent == [("medical", "ADVICE:Dad prepare for cardiology")]
+
+    def test_voice_source_with_attachments_routes_to_qa_not_ingest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chat = _FakeChatClient()
+        instance, paperless, _ = _make_bot(tmp_path, monkeypatch, chat)
+        seen: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            bot.qa, "answer_question", lambda q: seen.append(("qa", q)) or f"QA:{q}"
+        )
+
+        event = {
+            "seq": 23,
+            "type": "message",
+            "payload": {
+                "text": "What's Dad's BP?",
+                "source": "voice",
+                "voice_transcript": "What's Dad's BP?",
+                "attachments": [
+                    {
+                        "attachment_id": "voice-1",
+                        "filename": "note.ogg",
+                        "mime_type": "audio/ogg",
+                    }
+                ],
+            },
+        }
+        assert instance.process_event(event) is False
+        assert seen == [("qa", "What's Dad's BP?")]
+        assert chat.fetched == []
+        assert paperless.uploads == []
+        assert chat.sent == [("medical", "QA:What's Dad's BP?")]
+
+    def test_captioned_help_with_voice_transcript_sends_help(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chat = _FakeChatClient()
+        instance, _, _ = _make_bot(tmp_path, monkeypatch, chat)
+        monkeypatch.setattr("src.people.load_people", lambda: {"alice": ALICE})
+
+        event = {
+            "seq": 24,
+            "type": "message",
+            "payload": {
+                "text": "/help\n\nsome background audio",
+                "source": "voice",
+                "voice_transcript": "some background audio",
+            },
+        }
+        assert instance.process_event(event) is False
+        assert len(chat.sent) == 1
+        assert "Send a PDF or photo" in chat.sent[0][1]
+        assert "voice note" in chat.sent[0][1].lower()
 
 
 class TestSendMessageNonRaising:
