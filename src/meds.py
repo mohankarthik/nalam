@@ -342,7 +342,7 @@ def current(
         if m.frequency is None:
             m.frequency = next((x.frequency for x in episode if x.frequency), None)
 
-    from src.drugs import load_drugs, lookup
+    from src.drugs import is_non_medicine, load_drugs
 
     table = load_drugs()
 
@@ -362,8 +362,7 @@ def current(
         #
         # Both stay in medication_events: they happened, and --history must find
         # them. They are simply not medicines, and this is a list of medicines.
-        d = lookup(m.drug, table)
-        if d and (d.device or d.single_dose):
+        if is_non_medicine(m.drug, table):
             continue
 
         ends = course_ends(m)
@@ -373,15 +372,26 @@ def current(
     return active
 
 
-def from_document(con: sqlite3.Connection, document_id: int) -> list[Med]:
-    return _rows_to_meds(
-        con.execute(
-            """SELECT * FROM medication_events
-               WHERE document_id = ? AND event IN ('prescribed', 'changed')
-               ORDER BY id""",
+def from_document(
+    con: sqlite3.Connection,
+    document_id: int,
+    *,
+    events: Optional[tuple[str, ...]] = None,
+) -> list[Med]:
+    if events:
+        placeholders = ",".join("?" for _ in events)
+        rows = con.execute(
+            f"""SELECT * FROM medication_events
+                WHERE document_id = ? AND event IN ({placeholders})
+                ORDER BY id""",
+            (document_id, *events),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT * FROM medication_events WHERE document_id = ? ORDER BY id",
             (document_id,),
         ).fetchall()
-    )
+    return _rows_to_meds(rows)
 
 
 def _norm_dose(text: Optional[str]) -> str:
@@ -421,7 +431,7 @@ def reconcile(
     prescription does not mean it was stopped -- a consultation routinely omits a
     patient's other long-term medication. Only a human can say.
     """
-    incoming = from_document(con, document_id)
+    incoming = from_document(con, document_id, events=("prescribed", "changed"))
     as_of = next((m.effective for m in incoming if m.effective), None)
     as_of_date: Optional[datetime.date] = None
     if as_of:

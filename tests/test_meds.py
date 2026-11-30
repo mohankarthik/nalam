@@ -1061,6 +1061,23 @@ class TestDrugMatchingSafetyInvariants:
         assert molecules("INJECTION FLUARIX INFLUENZA", table) == [
             "Influenza vaccine, split-virion"
         ]
+        assert molecules("ALPRAX 0.5 MG", table) == ["Alprazolam"]
+        assert molecules("DOLO 650 MG", table) == ["Paracetamol"]
+        assert molecules("PREVENAR 13 PFS", table) == ["Pneumococcal conjugate (13-valent)"]
+        assert molecules("VAXIGRIP VIAL", table) == [
+            "Influenza vaccine, quadrivalent, split-virion"
+        ]
+        assert molecules("ROTATEQ DOSE-1", table) == ["Rotavirus vaccine, live, oral, pentavalent"]
+        assert molecules("HEXAXIM BOOSTER", table) == [
+            "Diphtheria toxoid",
+            "Tetanus toxoid",
+            "Acellular pertussis",
+            "Inactivated poliovirus",
+            "Hepatitis B surface antigen",
+            "Haemophilus influenzae type b conjugate",
+        ]
+        assert molecules("CIPROFLOXACIN 1G", table) == ["Ciprofloxacin"]
+        assert molecules("CALPOL 250 MG/5 ML", table) == ["Paracetamol"]
 
     def test_combo_suffixes_and_multi_drug_lines_never_drop_second_ingredient(self, table) -> None:
         assert molecules("TAB ROSUVAS CP 10", table) == [
@@ -1078,12 +1095,59 @@ class TestDrugMatchingSafetyInvariants:
             "EVION XX",
             "Q gold m 100",
             "Duolin -Id",
+            "PAN L",
+            "PAN 40 L",
+            "PAN 40L",
+            "RABLET L",
+            "TELMA-L",
+            "PAN G",
+            "PAN 40 G",
+            "PAN K",
+            "PAN 40 K",
+            "PAN UNIT",
+            "PAN UNITS",
+            "PAN MG",
+            "PAN %",
             "losar and galvus met",
             "Calpol/Crocin drops",
             "Fluarix Tetra/Vaxigrip",
             "Tab. CCM (Calcium Citrate Malate + Vitamin D3 + Folic Acid)",
         ):
             assert lookup(unsafe, table) is None, f"expected refusal for {unsafe!r}"
+
+    def test_is_non_medicine_handles_single_and_slash_vaccines(self, table, tmp_path) -> None:
+        from src import db, meds
+        from src.drugs import is_non_medicine
+
+        assert lookup("Fluarix Tetra/Vaxigrip", table) is None
+        assert is_non_medicine("Fluarix Tetra/Vaxigrip", table) is True
+        assert is_non_medicine("Fluarix Tetra/Dolo 650", table) is False
+        assert is_non_medicine("Dolo 650", table) is False
+        assert is_non_medicine("BIPAP at night", table) is True
+        assert is_non_medicine("Prevenar 13 PFS", table) is True
+
+        con = db.connect(str(tmp_path / "t.db"))
+        d1 = db.upsert_document(
+            con,
+            subject="Child Doe",
+            source_path="vac.pdf",
+            doc_type="prescription",
+            doc_date="2026-05-26",
+        )
+        con.execute(
+            """INSERT INTO medication_events
+                 (document_id, subject, drug, event, effective, raw_text, entered_by, status)
+               VALUES (?,'Child Doe',?,'prescribed','2026-05-26',?,'extractor','ok')""",
+            (d1, "Fluarix Tetra/Vaxigrip", "Fluarix Tetra/Vaxigrip"),
+        )
+        con.execute(
+            """INSERT INTO medication_events
+                 (document_id, subject, drug, event, effective, raw_text, entered_by, status)
+               VALUES (?,'Child Doe',?,'prescribed','2026-05-26',?,'extractor','ok')""",
+            (d1, "Dolo 650", "Dolo 650"),
+        )
+        con.commit()
+        assert [m.drug for m in meds.current(con, "Child Doe")] == ["Dolo 650"]
 
 
 class TestWriteTimeGenericAndReconcileFixes:
@@ -1275,3 +1339,12 @@ class TestWriteTimeGenericAndReconcileFixes:
         assert [(old.drug, new.strength) for old, new in rec.changed] == [("Atorva", "40mg")]
         assert [m.drug for m in rec.continued] == ["Ecosprin"]
         assert rec.stopped == []
+
+        # Backward compatibility for routes.py encounter detail view: from_document
+        # without `events=` still returns human stopped/continued rows tied to d2.
+        all_doc_meds = meds.from_document(con, d2)
+        assert [(m.drug, m.event) for m in all_doc_meds] == [
+            ("Atorva", "prescribed"),
+            ("Ecosprin", "prescribed"),
+            ("OldMed", "stopped"),
+        ]

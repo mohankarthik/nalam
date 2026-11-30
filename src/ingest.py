@@ -81,6 +81,12 @@ def ingest_document(
         return _dispatch_kind(con, "radiology", doc, ocr_text, paperless_id, doc_date)
 
     if classified_type in ("discharge", "prescription"):
+        if is_lab(doc):
+            logger.warning(
+                "Routing %s as %s (classified_type overrides is_lab heuristic)",
+                doc.rel,
+                classified_type,
+            )
         return _dispatch_kind(con, classified_type, doc, ocr_text, paperless_id, doc_date)
 
     if is_lab(doc):

@@ -49,9 +49,17 @@ def _classify_prompt() -> str:
     return prompt
 
 
+def _doc_owners(con) -> dict[str, str]:
+    """Map each already-ingested source_path to its owning doc_type."""
+    return {
+        r["source_path"]: r["doc_type"]
+        for r in con.execute("SELECT source_path, doc_type FROM documents").fetchall()
+    }
+
+
 def _done_paths(con) -> set[str]:
     """Every document source_path already owned by any extractor."""
-    return {r["source_path"] for r in con.execute("SELECT source_path FROM documents").fetchall()}
+    return set(_doc_owners(con))
 
 
 def run_discharge(con, limit: int = 0) -> None:
@@ -66,8 +74,11 @@ def run_discharge(con, limit: int = 0) -> None:
         for d in docs
         if d.suffix == ".pdf" and (is_discharge(d) or classified_type(d.rel) == "discharge")
     ]
-    done = _done_paths(con)
-    todo = [d for d in todo if d.rel not in done]
+    owners = _doc_owners(con)
+    skipped_other = sum(1 for d in todo if d.rel in owners and owners[d.rel] != "discharge")
+    if skipped_other:
+        logger.info(f"  ({skipped_other} matching docs skipped: already owned by another doc_type)")
+    todo = [d for d in todo if d.rel not in owners]
     if limit:
         todo = todo[:limit]
 
@@ -172,8 +183,11 @@ def run_prescriptions(con, limit: int = 0, person: str | None = None) -> None:
     if person:
         todo = [d for d in todo if d.correspondent == person]
 
-    done = _done_paths(con)
-    todo = [d for d in todo if d.rel not in done]
+    owners = _doc_owners(con)
+    skipped_other = sum(1 for d in todo if d.rel in owners and owners[d.rel] != "prescription")
+    if skipped_other:
+        logger.info(f"  ({skipped_other} matching docs skipped: already owned by another doc_type)")
+    todo = [d for d in todo if d.rel not in owners]
     if limit:
         todo = todo[:limit]
 
@@ -237,8 +251,11 @@ def run_radiology(con, limit: int = 0, person: str | None = None) -> None:
     if person:
         todo = [d for d in todo if d.correspondent == person]
 
-    done = _done_paths(con)
-    todo = [d for d in todo if d.rel not in done]
+    owners = _doc_owners(con)
+    skipped_other = sum(1 for d in todo if d.rel in owners and owners[d.rel] != "radiology")
+    if skipped_other:
+        logger.info(f"  ({skipped_other} matching docs skipped: already owned by another doc_type)")
+    todo = [d for d in todo if d.rel not in owners]
     if limit:
         todo = todo[:limit]
 
@@ -393,8 +410,11 @@ def main() -> None:
     if args.person:
         labs = [d for d in labs if d.correspondent == args.person]
 
-    done = _done_paths(con)
-    todo = [d for d in labs if d.rel not in done]
+    owners = _doc_owners(con)
+    skipped_other = sum(1 for d in labs if d.rel in owners and owners[d.rel] != "lab")
+    if skipped_other:
+        logger.info(f"  ({skipped_other} matching docs skipped: already owned by another doc_type)")
+    todo = [d for d in labs if d.rel not in owners]
     if args.limit:
         todo = todo[: args.limit]
 

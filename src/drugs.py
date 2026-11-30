@@ -135,6 +135,12 @@ _NOISE_FORM_ROUTE_WORDS = {
     "PEN",
     "PREFILLED",
     "SYRINGE",
+    "PFS",
+    "VIAL",
+    "VIALS",
+    "AMP",
+    "AMPOULE",
+    "AMPOULES",
     "DISPERSIBLE",
     "DT",
     "CHEWABLE",
@@ -166,14 +172,20 @@ _NOISE_FORM_ROUTE_WORDS = {
     "I/V",
 }
 
+# Join unambiguous multi-letter units (or %) ONLY when immediately preceded
+# by a number token (e.g. "0 5 MG" -> "0 5MG", "100 UNITS" -> "100UNITS").
+# Single-letter tokens (L, G, K, U) are intentionally excluded so FDC
+# combination suffixes like "PAN L", "PAN 40 L", "RABLET L", "TELMA-L",
+# "PAN 40 G", and "PAN 40 K" are always refused.
+_SPACED_UNIT_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s+((?:MG|MCG|UG|GM|GMS|ML|IU|UNITS?|MEQ|MMOL|MILLION|MU)\b|%)",
+    re.IGNORECASE,
+)
+
 _STRENGTH_TOKEN_RE = re.compile(
-    r"^(?:"
-    r"\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?"
-    r"(?:MG|MCG|UG|G|GM|GMS|ML|L|IU|UNITS?|U|K|%|MEQ|MMOL|MILLION|B|MU)?"
-    r"(?:/\d+(?:\.\d+)?(?:ML|MG|MCG|G|GM|HR|HRS|H))?"
-    r"|(?:MG|MCG|UG|G|GM|GMS|ML|L|IU|UNITS?|K|%|MEQ|MMOL)"
-    r"|\d+(?:\.\d+)?\s*%"
-    r")$",
+    r"^\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?"
+    r"(?:MG|MCG|UG|G|GM|GMS|ML|IU|UNITS?|U|K|%|MEQ|MMOL|MILLION|B|MU)?"
+    r"(?:/(?:\d+(?:\.\d+)?)?(?:ML|MG|MCG|G|GM|HR|HRS|H))?$",
     re.IGNORECASE,
 )
 
@@ -264,9 +276,12 @@ def _is_pure_strength_or_form_noise(rem: str, single_dose: bool = False) -> tupl
     rem_clean = re.sub(r"\bI\s+V\b", "IV", rem_clean)
     rem_clean = re.sub(r"\bS\s+C\b", "SC", rem_clean)
     rem_clean = re.sub(r"\bP\s+V\b", "PV", rem_clean)
+    rem_clean = _SPACED_UNIT_RE.sub(r"\1\2", rem_clean)
 
     if single_dose:
-        rem_clean = re.sub(r"\b(?:1ST|2ND|3RD|4TH|BOOSTER)\s+DOSE\b", " ", rem_clean).strip()
+        rem_clean = re.sub(
+            r"\b(?:(?:1ST|2ND|3RD|4TH|BOOSTER)\s+DOSE|DOSE\s*\d+|BOOSTER)\b", " ", rem_clean
+        ).strip()
 
     if not rem_clean:
         return True, "noise_ok"
@@ -278,6 +293,8 @@ def _is_pure_strength_or_form_noise(rem: str, single_dose: bool = False) -> tupl
         tu = t.upper()
         if tu in {"/", "&", "+", "AND", "WITH"}:
             return False, f"conjunction:{tu}"
+        if _STRENGTH_TOKEN_RE.match(tu) or _GLUED_STRENGTH_FORM_RE.match(tu):
+            continue
         if "/" in tu and tu not in {"N/D", "P/V", "S/C", "I/M", "I/V"}:
             parts = tu.split("/")
             if not all(_STRENGTH_TOKEN_RE.match(p) for p in parts if p):
@@ -285,8 +302,6 @@ def _is_pure_strength_or_form_noise(rem: str, single_dose: bool = False) -> tupl
             continue
         if _RELEASE_MOD_RE.fullmatch(tu):
             return False, f"unmatched_release_modifier:{tu}"
-        if _STRENGTH_TOKEN_RE.match(tu) or _GLUED_STRENGTH_FORM_RE.match(tu):
-            continue
         if tu in _NOISE_FORM_ROUTE_WORDS:
             continue
         return False, f"unrecognized_token:{tu}"
@@ -386,6 +401,25 @@ def lookup(printed: str, table: Optional[dict[str, dict]] = None) -> Optional[Dr
     """
     drug, _reason = lookup_with_reason(printed, table)
     return drug
+
+
+def is_non_medicine(printed: str, table: Optional[dict[str, dict]] = None) -> bool:
+    """Return True if printed names a device or single-dose vaccine (never 'currently taking').
+
+    Also handles slash-separated alternatives like 'Fluarix Tetra/Vaxigrip':
+    returns True only when every non-empty component resolves to a device or
+    single_dose entry, so a vaccine paired with a real drug is never hidden.
+    """
+    table = table if table is not None else load_drugs()
+    d = lookup(printed, table)
+    if d is not None:
+        return bool(d.device or d.single_dose)
+    if "/" in (printed or ""):
+        parts = [p.strip() for p in printed.split("/") if p.strip()]
+        if len(parts) >= 2:
+            resolved = [lookup(p, table) for p in parts]
+            return all(r is not None and (r.device or r.single_dose) for r in resolved)
+    return False
 
 
 def molecules(printed: str, table: Optional[dict[str, dict]] = None) -> list[str]:
