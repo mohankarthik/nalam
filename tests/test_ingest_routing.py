@@ -241,6 +241,23 @@ class TestRouting:
         assert result == {"doc_type": "unsupported", "note": "not a PDF"}
         assert "branch" not in stub_extractors  # never even tried to extract
 
+    def test_encrypted_pdf_is_reported_not_dropped(
+        self, stub_extractors: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("src.extractor.is_encrypted", lambda pdf: True)
+        doc = _doc(tag="Medical/General", title="Policy Document")
+        result = ingest.ingest_document(None, doc)
+        assert result["doc_type"] == "encrypted"
+        assert "branch" not in stub_extractors
+
+    def test_classified_radiology_beats_lab_tag(self, stub_extractors: dict[str, Any]) -> None:
+        """A classifier-identified imaging report filed under Medical/Reports
+        with an opaque title must route to radiology, never explode into lab rows."""
+        doc = _doc(tag="Medical/Reports", title="2026-07-12 - Report")
+        result = ingest.ingest_document(None, doc, classified_type="radiology")
+        assert stub_extractors["branch"] == "radiology"
+        assert result["doc_type"] == "radiology"
+
 
 def test_run_discharge_skips_document_owned_by_radiology(
     tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -275,11 +292,36 @@ def test_run_discharge_skips_document_owned_by_radiology(
     assert called == []
     assert con.execute("SELECT count(*) FROM review_queue").fetchone()[0] == 0
 
-    def test_encrypted_pdf_is_reported_not_dropped(
-        self, stub_extractors: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("src.extractor.is_encrypted", lambda pdf: True)
-        doc = _doc(tag="Medical/General", title="Policy Document")
-        result = ingest.ingest_document(None, doc)
-        assert result["doc_type"] == "encrypted"
-        assert "branch" not in stub_extractors
+
+def test_run_radiology_routes_classifier_only_reports_doc_and_labs_excludes_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Medical/Reports scan with an opaque title classified as 'radiology'
+    must route to radiology in run_radiology() and be excluded from lab selection."""
+    import run_extract
+    from src import db
+
+    con = db.connect(str(tmp_path / "t.db"))
+    doc = _doc(tag="Medical/Reports", title="2026-07-12 - Opaque Study")
+
+    class _FakePaperless:
+        def ocr_index(self):
+            return {}
+
+        def document_id_index(self):
+            return {}
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_ingest_document(c, d, ocr_text=None, paperless_id=None, *, classified_type=None):
+        seen.append((d.rel, classified_type))
+        return {"doc_type": "radiology", "reports": 1, "unreadable": 0, "misfiled": None}
+
+    monkeypatch.setattr(run_extract, "collect", lambda: ([doc], []))
+    monkeypatch.setattr(run_extract, "classified_type", lambda rel: "radiology")
+    monkeypatch.setattr(run_extract, "Paperless", _FakePaperless)
+    monkeypatch.setattr(run_extract, "ingest_document", fake_ingest_document)
+
+    assert run_extract._select_labs([doc]) == []
+    run_extract.run_radiology(con)
+    assert seen == [(doc.rel, "radiology")]

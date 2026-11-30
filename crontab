@@ -10,10 +10,11 @@ SHELL=/bin/sh
 # enough to run often so new scans get filed same-day.
 0 */6 * * * cd /app && python run_sync.py
 
-# Daily 04:30 IST: classify new PDFs, then extract labs, discharge summaries,
-# prescriptions and radiology reports (cached, idempotent, ownership-guarded).
+# Daily 04:30 IST: classify new PDFs, then extract radiology, discharge summaries,
+# prescriptions, and labs (cached, idempotent, ownership-guarded). Radiology runs
+# before labs so Medical/Reports imaging scans never misroute into observations;
 # `;`-separated so one failing pass does not skip the rest.
-30 4 * * * cd /app && python run_extract.py --classify; python run_extract.py; python run_extract.py --discharge; python run_extract.py --prescriptions; python run_extract.py --radiology
+30 4 * * * cd /app && python run_extract.py --classify; python run_extract.py --radiology; python run_extract.py --discharge; python run_extract.py --prescriptions; python run_extract.py
 
 # Weekly Sunday 05:00 IST: print medication-reconciliation diffs to the log
 # for review. Read-only -- it never writes a decision on its own; that's

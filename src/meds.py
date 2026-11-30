@@ -392,14 +392,13 @@ def _norm_dose(text: Optional[str]) -> str:
 
 
 def is_long_term(med: Med) -> bool:
-    """Is this a drug someone stays on, rather than a course that ends itself?
+    """Is this a drug someone stays on, rather than a short acute course?
 
-    A five-day antibiotic needs no decision from anyone: the prescription says
-    how long, and `course_ends` retires it on that date. Asking about it is
-    asking a question whose answer is already written down.
-
-    Only open-ended drugs -- the statin, the metformin, the antiplatelet -- are
-    genuinely ambiguous, and those are the ones worth a human's attention.
+    Only short courses (<= 14 days, e.g. a 7-day antibiotic) auto-end via
+    `course_ends()`. Refill durations > 14 days ("FOR 1 MONTH", "60 D",
+    "3 Months") intentionally keep `course_ends(med) is None` so they stay in
+    `current()` and surface in `reconcile()` for human confirmation rather than
+    silently expiring active chronic therapy (until Phase Four's FHIR split).
     """
     return course_ends(med) is None
 
@@ -414,7 +413,9 @@ def reconcile(
 
     Surfaces CHANGES only: a new drug, a changed dose, a drug that has vanished.
     A consultation that re-prescribes the same list produces no cards at all,
-    because there is nothing to decide.
+    because there is nothing to decide. Because `course_ends()` caps auto-expiry
+    at 14 days, refill durations > 14 days ("1 month", "60 D") also surface here
+    for explicit human confirmation.
 
     `stopped` is a PROPOSAL, never a conclusion. A drug missing from one
     prescription does not mean it was stopped -- a consultation routinely omits a

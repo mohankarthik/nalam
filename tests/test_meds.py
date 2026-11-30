@@ -1087,7 +1087,7 @@ class TestDrugMatchingSafetyInvariants:
 
 
 class TestWriteTimeGenericAndReconcileFixes:
-    def test_ingest_populates_generic_for_ok_and_review_rows(
+    def test_ingest_populates_generic_only_for_corroborated_ok_rows(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import io
@@ -1148,9 +1148,43 @@ class TestWriteTimeGenericAndReconcileFixes:
         ).fetchall()
         assert [(r["drug"], r["generic"], r["status"]) for r in rows] == [
             ("Atorva", "Atorvastatin", "ok"),
-            ("Ecosprin", "Aspirin", "review"),
-            ("Tab. Rosuvas CV", "Rosuvastatin + Clopidogrel", "review"),
+            ("Ecosprin", None, "review"),
+            ("Tab. Rosuvas CV", None, "review"),
         ]
+
+    def test_one_month_refill_is_long_term_and_reconciled(self, tmp_path) -> None:
+        from src import db, meds
+
+        m = Med(
+            "Atorva",
+            "Atorvastatin",
+            "20mg",
+            "0-0-1",
+            "FOR 1 MONTH",
+            "2025-01-01",
+            "prescribed",
+            "ok",
+        )
+        assert meds.is_long_term(m) is True
+
+        con = db.connect(str(tmp_path / "t.db"))
+        d1 = db.upsert_document(
+            con,
+            subject="Alice Doe",
+            source_path="rx1.pdf",
+            doc_type="prescription",
+            doc_date="2025-01-01",
+        )
+        con.execute(
+            """INSERT INTO medication_events
+                 (document_id, subject, drug, generic, strength, frequency, duration,
+                  event, effective, raw_text, entered_by, status)
+               VALUES (?,?,?,?,?,?,?,'prescribed','2025-01-01','Atorva','extractor','ok')""",
+            (d1, "Alice Doe", "Atorva", "Atorvastatin", "20mg", "0-0-1", "FOR 1 MONTH"),
+        )
+        con.commit()
+        rec = meds.reconcile(con, "Alice Doe", d1)
+        assert [x.drug for x in rec.started] == ["Atorva"]
 
     def test_reconcile_uses_pre_document_state_and_ignores_human_stops(self, tmp_path) -> None:
         from src import db, meds

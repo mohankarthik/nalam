@@ -76,7 +76,10 @@ def run_discharge(con, limit: int = 0) -> None:
     for i, d in enumerate(todo, 1):
         try:
             result = ingest_document(
-                con, d, paperless_id=id_for(paperless_ids, d.correspondent, d.rel)
+                con,
+                d,
+                paperless_id=id_for(paperless_ids, d.correspondent, d.rel),
+                classified_type=classified_type(d.rel),
             )
         except Exception as e:
             logger.error(f"[{i}/{len(todo)}] {d.rel}: {e}")
@@ -190,6 +193,7 @@ def run_prescriptions(con, limit: int = 0, person: str | None = None) -> None:
                 d,
                 ocr_text=ocr_for(ocr, d.correspondent, d.rel),
                 paperless_id=id_for(paperless_ids, d.correspondent, d.rel),
+                classified_type=classified_type(d.rel),
             )
         except Exception as e:
             logger.error(f"[{i}/{len(todo)}] {d.rel}: {e}")
@@ -254,6 +258,7 @@ def run_radiology(con, limit: int = 0, person: str | None = None) -> None:
                 d,
                 ocr_text=ocr_for(ocr, d.correspondent, d.rel),
                 paperless_id=id_for(paperless_ids, d.correspondent, d.rel),
+                classified_type=classified_type(d.rel),
             )
         except Exception as e:
             logger.error(f"[{i}/{len(todo)}] {d.rel}: {e}")
@@ -325,6 +330,25 @@ def reclassify(con) -> None:
     logger.info(f"named {fixed} of {before} previously-unnamed observations")
 
 
+def _select_labs(docs) -> list:
+    """PDFs eligible for the lab pass.
+
+    Excludes title-matched radiology AND documents the page-1 classifier
+    already identified as radiology/discharge/prescription (e.g. a
+    Medical/Reports imaging scan with an opaque title).
+    """
+    labs = []
+    for d in docs:
+        if d.suffix != ".pdf" or is_radiology(d):
+            continue
+        ctype = classified_type(d.rel)
+        if ctype in ("radiology", "discharge", "prescription"):
+            continue
+        if is_lab(d) or ctype == "lab":
+            labs.append(d)
+    return labs
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--limit", type=int, default=0, help="Ingest at most N documents")
@@ -365,22 +389,7 @@ def main() -> None:
         return
 
     docs, _skipped = collect()
-    # is_radiology() first: imaging shares the Medical/Reports tag with labs, so
-    # is_lab() would otherwise claim an echo/USG and ingest_document would route
-    # it to ingest_radiology anyway -- but a radiology doc has no business padding
-    # the "N lab PDFs" count or the labs todo. It is the --radiology pass's job.
-    # is_lab() title/tag heuristic OR the page-1 classifier, like run_radiology()
-    # and run_discharge(): a lab report whose title is an opaque abbreviation
-    # ("TMS", "ABG") sits under no Reports tag and matches no title pattern, so
-    # without the classifier backstop it was never ingested. is_radiology() still
-    # wins first -- an echo/USG must not pad the lab count or explode into rows.
-    labs = [
-        d
-        for d in docs
-        if d.suffix == ".pdf"
-        and (is_lab(d) or classified_type(d.rel) == "lab")
-        and not is_radiology(d)
-    ]
+    labs = _select_labs(docs)
     if args.person:
         labs = [d for d in labs if d.correspondent == args.person]
 
@@ -394,7 +403,10 @@ def main() -> None:
     for i, d in enumerate(todo, 1):
         try:
             result = ingest_document(
-                con, d, paperless_id=id_for(paperless_ids, d.correspondent, d.rel)
+                con,
+                d,
+                paperless_id=id_for(paperless_ids, d.correspondent, d.rel),
+                classified_type=classified_type(d.rel),
             )
             logger.info(
                 f"[{i}/{len(todo)}] {d.correspondent} | {d.title} -> "

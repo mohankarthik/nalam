@@ -42,6 +42,8 @@ def ingest_document(
     doc,
     ocr_text: Optional[str] = None,
     paperless_id: Optional[int] = None,
+    *,
+    classified_type: Optional[str] = None,
 ) -> dict:
     """Route one document to its extractor and ingest it. Returns a result dict.
 
@@ -51,11 +53,13 @@ def ingest_document(
     shared with the on-demand queue (run_extract_queue.py) so nightly and
     on-demand routing can never drift apart.
 
-    is_radiology() is checked FIRST, deliberately: imaging shares the
-    Medical/Reports tag with lab reports, so is_lab() -- which routes on that tag
-    -- would otherwise claim an echo or USG and explode it into junk analyte rows
-    (the failure radiology_reports exists to prevent). classify() is the
-    content-based backstop for an imaging report whose title names no study.
+    is_radiology() and an explicit ``classified_type`` of 'radiology' or
+    'discharge' are checked BEFORE is_lab(): imaging shares the
+    Medical/Reports tag with lab reports, so is_lab() -- which routes on that
+    tag -- would otherwise claim an echo/USG or content-classified radiology PDF
+    with an opaque title and explode it into junk analyte rows (the failure
+    radiology_reports exists to prevent). classify() is the content-based
+    backstop when ``classified_type`` was not supplied.
 
     ``ocr_text`` corroborates the prescription and radiology branches (labs and
     discharge summaries corroborate off the PDF's own text layer; see
@@ -73,35 +77,20 @@ def ingest_document(
         except ValueError:
             doc_date = None
 
-    if is_radiology(doc):
-        return _radiology_result(con, doc, ocr_text, paperless_id, doc_date)
+    if is_radiology(doc) or classified_type == "radiology":
+        return _dispatch_kind(con, "radiology", doc, ocr_text, paperless_id, doc_date)
+
+    if classified_type in ("discharge", "prescription"):
+        return _dispatch_kind(con, classified_type, doc, ocr_text, paperless_id, doc_date)
 
     if is_lab(doc):
-        committed, queued = ingest_lab(
-            con,
-            rel_path=doc.rel,
-            subject=doc.correspondent,
-            doc_date=doc_date,
-            paperless_id=paperless_id,
-            abs_path=doc.path,
-        )
-        return {"doc_type": "lab", "committed": committed, "review": queued}
+        return _dispatch_kind(con, "lab", doc, ocr_text, paperless_id, doc_date)
 
     if is_discharge(doc):
-        meds, encs, misfiled = ingest_discharge(
-            con,
-            rel_path=doc.rel,
-            subject=doc.correspondent,
-            doc_date=doc_date,
-            paperless_id=paperless_id,
-            abs_path=doc.path,
-        )
-        return {
-            "doc_type": "discharge",
-            "medications": meds,
-            "encounters": encs,
-            "misfiled": misfiled,
-        }
+        return _dispatch_kind(con, "discharge", doc, ocr_text, paperless_id, doc_date)
+
+    if classified_type == "lab":
+        return _dispatch_kind(con, "lab", doc, ocr_text, paperless_id, doc_date)
 
     pdf = open(doc.path, "rb").read()
     if is_encrypted(pdf):
@@ -130,6 +119,16 @@ def ingest_document(
     # uncertainty, and a vaccination cert lists shots that are not prescriptions.
     if kind == "other" and verdict.get("has_medications"):
         kind = "prescription"
+    if kind in ("prescription", "discharge", "lab", "radiology"):
+        return _dispatch_kind(con, kind, doc, ocr_text, paperless_id, doc_date)
+
+    return {"doc_type": kind, "note": "no extractor for this document type yet"}
+
+
+def _dispatch_kind(con, kind: str, doc, ocr_text, paperless_id, doc_date) -> dict:
+    """Invoke the extractor/ingestor matching `kind` and shape its summary dict."""
+    if kind == "radiology":
+        return _radiology_result(con, doc, ocr_text, paperless_id, doc_date)
     if kind == "prescription":
         meds, bad, misfiled = ingest_prescription(
             con,
@@ -146,7 +145,6 @@ def ingest_document(
             "uncorroborated": bad,
             "misfiled": misfiled,
         }
-
     if kind == "discharge":
         meds, encs, misfiled = ingest_discharge(
             con,
@@ -162,22 +160,15 @@ def ingest_document(
             "encounters": encs,
             "misfiled": misfiled,
         }
-
-    if kind == "lab":
-        committed, queued = ingest_lab(
-            con,
-            rel_path=doc.rel,
-            subject=doc.correspondent,
-            doc_date=doc_date,
-            paperless_id=paperless_id,
-            abs_path=doc.path,
-        )
-        return {"doc_type": "lab", "committed": committed, "review": queued}
-
-    if kind == "radiology":
-        return _radiology_result(con, doc, ocr_text, paperless_id, doc_date)
-
-    return {"doc_type": kind, "note": "no extractor for this document type yet"}
+    committed, queued = ingest_lab(
+        con,
+        rel_path=doc.rel,
+        subject=doc.correspondent,
+        doc_date=doc_date,
+        paperless_id=paperless_id,
+        abs_path=doc.path,
+    )
+    return {"doc_type": "lab", "committed": committed, "review": queued}
 
 
 def _radiology_result(con, doc, ocr_text, paperless_id, doc_date) -> dict:
@@ -583,9 +574,6 @@ def ingest_discharge(
         (document_id,),
     )
 
-    from src.drugs import load_drugs, lookup
-
-    drug_table = load_drugs()
     n_med = 0
     for m in d.medications:
         if json.dumps(m, ensure_ascii=False) in reviewed:
@@ -593,23 +581,19 @@ def ingest_discharge(
         drug = (m.get("drug") or "").strip()
         if not drug:
             continue
-        matched = lookup(drug, drug_table)
-        generic = (
-            " + ".join(matched.generic)
-            if matched and matched.confirmed and matched.generic
-            else None
-        )
+        # Discharge meds always land as status='review'; leave generic=None until
+        # human confirmation (apply_drug_decision) so uncorroborated OCR never
+        # merges into an existing trusted drug's molecule key in meds.current().
         con.execute(
             """INSERT INTO medication_events
-                 (document_id, subject, drug, generic, strength, form, dose, frequency,
+                 (document_id, subject, drug, strength, form, dose, frequency,
                   duration, event, effective, raw_text, entered_by, status,
                   review_reason)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 document_id,
                 actual,
                 drug,
-                generic,
                 m.get("strength"),
                 m.get("form"),
                 m.get("dose"),
@@ -869,7 +853,10 @@ def ingest_prescription(
         if not corroborated:
             n_uncorroborated += 1
 
-        matched = lookup(drug, drug_table) if drug else None
+        # Resolve molecule on write ONLY for corroborated ('ok') rows so an
+        # uncorroborated OCR misread in 'review' never acquires a molecule key
+        # and hijacks a trusted drug in meds.current().
+        matched = lookup(drug, drug_table) if (drug and corroborated) else None
         generic = (
             " + ".join(matched.generic)
             if matched and matched.confirmed and matched.generic

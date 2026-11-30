@@ -1,15 +1,13 @@
-"""Fill in molecules for drugs whose brand was added or resolved after ingest.
+"""Fill in molecules for trusted drugs whose brand was added to data/drugs.json later.
 
     python -m tools.reresolve_drugs --dry-run
     python -m tools.reresolve_drugs --db data/health.db
 
-`generic` is a normalized drug-table lookup (like `observations.analyte`), while
-`status` (`ok` vs `review`) independently gates whether a medication is trusted.
-Resolving `generic` across both `ok` and `review` rows fills missing molecules
-for discharge/uncorroborated rows without ever granting trust (`status` stays
-untouched), and only ever fills `NULL`s: an existing non-NULL `generic` that
-disagrees with `data/drugs.json` is surfaced as a conflict for human review,
-never silently overwritten.
+`generic` is written once, when a drug is confirmed -- so a brand confirmed in
+data/drugs.json AFTER that leaves existing `ok` rows on generic=NULL. It only
+ever fills a NULL (never silently overwriting conflicts), and leaves `review`
+rows untouched so an uncorroborated OCR misread never acquires a molecule key
+and merges into a trusted drug in `meds.current()`.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ def main() -> None:
     table = load_drugs()
 
     rows = con.execute("""SELECT id, subject, drug, generic, status FROM medication_events
-           ORDER BY subject, drug""").fetchall()
+           WHERE status = 'ok' ORDER BY subject, drug""").fetchall()
 
     filled, conflicts = [], []
     for r in rows:
@@ -40,29 +38,26 @@ def main() -> None:
         found = " + ".join(d.generic)
 
         if not r["generic"]:
-            filled.append((r["id"], r["subject"], r["drug"], r["status"], found))
+            filled.append((r["id"], r["subject"], r["drug"], found))
         elif r["generic"] != found:
-            conflicts.append((r["id"], r["subject"], r["drug"], r["status"], r["generic"], found))
+            conflicts.append((r["id"], r["subject"], r["drug"], r["generic"], found))
 
-    for _id, subject, drug, status, found in filled:
-        print(f"  {_id:>4}  [{status:<6}] {subject[:16]:<16} {drug[:24]:<24} -> {found}")
+    for _id, subject, drug, found in filled:
+        print(f"  {_id:>4}  {subject[:16]:<16} {drug[:24]:<24} -> {found}")
 
     if conflicts:
         print(
             f"\n  {len(conflicts)} row(s) already carry a DIFFERENT molecule than the table."
             "\n  Not touched. One of the two is wrong and a human has to say which:"
         )
-        for _id, subject, drug, status, was, now in conflicts:
-            print(
-                f"  {_id:>4}  [{status:<6}] {subject[:16]:<16} {drug[:24]:<24} "
-                f"has {was!r}, table says {now!r}"
-            )
+        for _id, subject, drug, was, now in conflicts:
+            print(f"  {_id:>4}  {subject[:16]:<16} {drug[:24]:<24} has {was!r}, table says {now!r}")
 
     if args.dry_run:
         print(f"\n  --dry-run: {len(filled)} row(s) would be filled. Nothing written.")
         return
 
-    for _id, _, _, _, found in filled:
+    for _id, _, _, found in filled:
         con.execute("UPDATE medication_events SET generic = ? WHERE id = ?", (found, _id))
     con.commit()
     print(f"\n  filled {len(filled)} row(s)")
