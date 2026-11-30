@@ -131,3 +131,79 @@ def test_a_strangers_discharge_still_commits_nothing(con, monkeypatch: pytest.Mo
     assert encs == 0
     assert con.execute("SELECT count(*) FROM encounters").fetchone()[0] == 0
     assert con.execute("SELECT count(*) FROM review_queue").fetchone()[0] == 1
+
+
+def test_real_extract_lab_does_not_strand_neonatal_or_refiled_observations(
+    con, monkeypatch: pytest.MonkeyPatch
+):
+    """Running real extract_lab(): folder-mismatch must not short-circuit
+    validator.check_result(), or neonatal ('B/O <mother>') and re-filed family
+    labs commit stranded with source_quality='image' and analyte=NULL."""
+    monkeypatch.setattr(
+        "src.extractor.text_layer",
+        lambda pdf: "Patient: B/O ALICE DOE\nAge: 3 Days\nHemoglobin 14.2 g/dL\n",
+    )
+    monkeypatch.setattr(
+        "src.extractor.call_with_pdf",
+        lambda *a, **k: (
+            {
+                "patient": {"name": "B/O ALICE DOE", "age": "3 Days", "lab": "City Labs"},
+                "results": [
+                    {
+                        "name": "Hemoglobin",
+                        "value": "14.2",
+                        "unit": "g/dL",
+                        "reference_range": "13.0 - 18.0",
+                        "section": "COMPLETE BLOOD COUNT",
+                    }
+                ],
+            },
+            "gemini",
+        ),
+    )
+
+    committed, queued = ingest.ingest_lab(con, "Baby/2024-07-26 - screen.pdf", "Baby Doe")
+    assert committed == 1
+    assert queued == 0
+    row = con.execute(
+        "SELECT subject, analyte, value_num, source_quality, status FROM observations"
+    ).fetchone()
+    assert dict(row) == {
+        "subject": "Baby Doe",
+        "analyte": "Haemoglobin",
+        "value_num": 14.2,
+        "source_quality": "text",
+        "status": "ok",
+    }
+
+
+def test_real_extract_lab_still_blocks_stranger_and_queues_mismatch(
+    con, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(
+        "src.extractor.text_layer",
+        lambda pdf: "Patient: Someone Unrelated\nAge: 45 Yr(s)\nHemoglobin 14.2 g/dL\n",
+    )
+    monkeypatch.setattr(
+        "src.extractor.call_with_pdf",
+        lambda *a, **k: (
+            {
+                "patient": {"name": "Someone Unrelated", "age": "45 Yr(s)"},
+                "results": [
+                    {
+                        "name": "Hemoglobin",
+                        "value": "14.2",
+                        "unit": "g/dL",
+                        "section": "COMPLETE BLOOD COUNT",
+                    }
+                ],
+            },
+            "gemini",
+        ),
+    )
+
+    committed, queued = ingest.ingest_lab(con, "Baby/2024-07-26 - stranger.pdf", "Baby Doe")
+    assert committed == 0
+    assert queued == 1
+    assert con.execute("SELECT count(*) FROM observations").fetchone()[0] == 0
+    assert con.execute("SELECT kind FROM review_queue").fetchone()["kind"] == "patient_mismatch"

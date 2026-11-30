@@ -274,14 +274,37 @@ def load_ignored() -> dict[str, dict]:
     return doc.get("ignored", {})
 
 
-def is_ignored(printed: str, section: str = "", ignored: Optional[dict] = None) -> bool:
-    """Does a printed test name resolve to a deliberately-dropped analyte?
+def load_ignored_sections() -> list[str]:
+    """Non-trackable report section substrings (gene coverage, sensitivity panels,
+    newborn screening metabolites, CPAP summaries) dropped at ingest when an item
+    did not match a live codebook analyte."""
+    if not os.path.exists(IGNORED):
+        return []
+    doc = config.load(IGNORED)
+    return [str(s).strip().lower() for s in (doc.get("ignored_sections") or []) if str(s).strip()]
+
+
+def is_ignored(
+    printed: str,
+    section: str = "",
+    ignored: Optional[dict] = None,
+    ignored_sections: Optional[list[str]] = None,
+) -> bool:
+    """Does a printed test name (or its non-trackable section) resolve to the
+    ignore list?
 
     Only meaningful for a name that did NOT resolve to a live codebook analyte:
-    a live match always wins first (a urine 'RBC' still lands on Urine RBC). This
-    reuses ``match()`` against the ignore list, so the same domain gating applies
-    -- a dropped urine alias only fires inside a urine section, never swallowing an
-    unrelated blood result that merely failed to resolve."""
+    a live match always wins first (a urine 'RBC' still lands on Urine RBC, and
+    a blood 'WBC' under FLOWCYTOMETRY still resolves). Section-level ignores drop
+    specialized non-trendable panels without polluting the review queue; analyte-
+    level ignores reuse ``match()`` so domain gating still applies.
+    """
+    sec = (section or "").strip().lower()
+    if sec:
+        sections = ignored_sections if ignored_sections is not None else load_ignored_sections()
+        if any(pat in sec for pat in sections):
+            return True
+
     ignored = ignored if ignored is not None else load_ignored()
     return bool(ignored) and match(printed, ignored, section) is not None
 

@@ -180,18 +180,37 @@ _INDEFINITE = re.compile(r"(continue|continous|continuous|lifelong|regular|sos|p
 _RATE = re.compile(r"(/|per\b)\s*(day|week|month|mth|mo|wk|m|w|d)\b", re.IGNORECASE)
 
 
-def course_ends(med: Med) -> Optional[datetime.date]:
-    """When a course explicitly ENDS, per the document. None = open-ended.
+# Words and phrases that are NOT finite course durations -- review schedules,
+# pregnancy milestones ("till 35wks."), or indefinite wording.
+_NON_COURSE = re.compile(
+    r"\b(?:review|follow[\s-]*up|till|until|up\s*to|upto)\b",
+    re.IGNORECASE,
+)
 
-    This is not inferring that a drug stopped -- it is reading what the
-    prescription actually says. An antibiotic prescribed 'X 7 DAYS' ended seven
-    days after discharge, and treating a years-old antibiotic as a current
-    medication is simply wrong. A drug with no stated duration stays open and
-    needs a human.
+# Interim safety cap (Phase Zero): Indian prescriptions routinely write chronic
+# maintenance meds with 30/60/90-day refill durations ("x 1 month", "60 D").
+# Auto-expiring durations > 14 days silently deletes chronic therapy from
+# current() without notice. Only short acute courses (<= 14 days) auto-end
+# here until Phase Four's FHIR MedicationStatement split lands.
+_MAX_AUTO_COURSE_DAYS = 14
+
+
+def course_ends(med: Med) -> Optional[datetime.date]:
+    """When a short acute course explicitly ENDS (<= 14 days). None = open-ended.
+
+    This is not inferring that a drug stopped -- it is reading what a short-term
+    prescription (e.g. a 7-day antibiotic) actually says. Longer refill
+    durations (> 14 days, e.g. "x 1 month", "60 D") and review/milestone
+    phrases ("till 35wks.", "review after 1 month") return None so chronic
+    medications never disappear silently.
     """
     if not med.effective or not med.duration:
         return None
-    if _INDEFINITE.search(med.duration) or _RATE.search(med.duration):
+    if (
+        _INDEFINITE.search(med.duration)
+        or _RATE.search(med.duration)
+        or _NON_COURSE.search(med.duration)
+    ):
         return None
 
     m = _DURATION.search(med.duration)
@@ -203,6 +222,8 @@ def course_ends(med: Med) -> Optional[datetime.date]:
     if factor is None:
         return None
     days = n * factor
+    if days > _MAX_AUTO_COURSE_DAYS:
+        return None
     try:
         start = datetime.date.fromisoformat(med.effective)
     except ValueError:
@@ -218,17 +239,19 @@ STALE_BEFORE = "2024-01-01"
 
 
 def current(
-    con: sqlite3.Connection, subject: str, as_of: Optional[datetime.date] = None
+    con: sqlite3.Connection,
+    subject: str,
+    as_of: Optional[datetime.date] = None,
+    *,
+    exclude_doc_id: Optional[int] = None,
 ) -> list[Med]:
     """What we believe the person is on now.
 
     The latest event per drug, unless that event was 'stopped' OR the document
-    stated a duration that has since elapsed.
+    stated a short acute duration (<= 14 days) that has since elapsed.
 
-    Note the word BELIEVE. A drug with no stated duration, prescribed in 2023 and
-    never reconciled, still shows as current -- because nothing has told us
-    otherwise, and silently ageing it out would delete drugs a person is still
-    taking. `stale` on those is the honest signal, not removal.
+    When `exclude_doc_id` is given, events belonging to that document are ignored
+    so `reconcile()` can reconstruct the true pre-document regimen at `as_of`.
     """
     as_of = as_of or datetime.date.today()
     rows = con.execute(
@@ -237,6 +260,8 @@ def current(
            ORDER BY effective DESC, id DESC""",
         (subject,),
     ).fetchall()
+    if exclude_doc_id is not None:
+        rows = [r for r in rows if r["document_id"] != exclude_doc_id]
 
     all_meds = _rows_to_meds(rows)  # newest first
 
@@ -351,10 +376,19 @@ def current(
 def from_document(con: sqlite3.Connection, document_id: int) -> list[Med]:
     return _rows_to_meds(
         con.execute(
-            "SELECT * FROM medication_events WHERE document_id = ? ORDER BY id",
+            """SELECT * FROM medication_events
+               WHERE document_id = ? AND event IN ('prescribed', 'changed')
+               ORDER BY id""",
             (document_id,),
         ).fetchall()
     )
+
+
+def _norm_dose(text: Optional[str]) -> str:
+    """Normalize dose/frequency formatting so '50 MG' == '50mg' and '0–1–0' == '0-1-0'."""
+    s = (text or "").replace("\u2013", "-").replace("\u2014", "-").lower().strip()
+    s = re.sub(r"(\d)\s+(mg|mcg|ug|g|gm|ml|iu|%)\b", r"\1\2", s)
+    return re.sub(r"\s+", " ", s)
 
 
 def is_long_term(med: Med) -> bool:
@@ -376,31 +410,27 @@ def reconcile(
     document_id: int,
     long_term_only: bool = True,
 ) -> Reconciliation:
-    """Diff a new medication list against what we believe is current.
+    """Diff a new medication list against what was current just before it arrived.
 
     Surfaces CHANGES only: a new drug, a changed dose, a drug that has vanished.
     A consultation that re-prescribes the same list produces no cards at all,
     because there is nothing to decide.
-
-    That restraint is the point. Hundreds of prescriptions x half a dozen drugs
-    is thousands of events; if every one became a card you would rubber-stamp
-    them, and a rubber-stamped review is worse than no review -- it launders a
-    guess into a decision. So: only changes, only open-ended drugs, and
-    `long_term_only` skips the self-expiring courses entirely.
 
     `stopped` is a PROPOSAL, never a conclusion. A drug missing from one
     prescription does not mean it was stopped -- a consultation routinely omits a
     patient's other long-term medication. Only a human can say.
     """
     incoming = from_document(con, document_id)
-    as_of = incoming[0].effective if incoming else None
+    as_of = next((m.effective for m in incoming if m.effective), None)
+    as_of_date: Optional[datetime.date] = None
+    if as_of:
+        try:
+            as_of_date = datetime.date.fromisoformat(as_of)
+        except ValueError:
+            as_of_date = None
 
-    # What was current BEFORE this document arrived.
-    previous = [
-        m
-        for m in current(con, subject)
-        if m.effective is None or as_of is None or m.effective < as_of
-    ]
+    # What was current as of this document's date, excluding this document itself.
+    previous = current(con, subject, as_of=as_of_date, exclude_doc_id=document_id)
 
     if long_term_only:
         incoming = [m for m in incoming if is_long_term(m)]
@@ -415,9 +445,9 @@ def reconcile(
         old = before.get(key)
         if old is None:
             rec.started.append(med)
-        elif (old.strength or "") != (med.strength or "") or (old.frequency or "") != (
-            med.frequency or ""
-        ):
+        elif _norm_dose(old.strength) != _norm_dose(med.strength) or _norm_dose(
+            old.frequency
+        ) != _norm_dose(med.frequency):
             rec.changed.append((old, med))
         else:
             rec.continued.append(med)

@@ -23,7 +23,14 @@ from typing import Optional
 
 from src import db
 from src.extractor import extract_lab
-from src.normalize import is_ignored, load_codebook, load_ignored, parse_value, resolve
+from src.normalize import (
+    is_ignored,
+    load_codebook,
+    load_ignored,
+    load_ignored_sections,
+    parse_value,
+    resolve,
+)
 from src.people import source_path
 from src.units import convert, load_units
 
@@ -204,6 +211,7 @@ def ingest_lab(
     doc_date: Optional[datetime.date] = None,
     paperless_id: Optional[int] = None,
     abs_path: Optional[str] = None,
+    cache_only: bool = False,
 ) -> tuple[int, int]:
     """Ingest one lab report. Returns (observations committed, items for review)."""
     path = abs_path or source_path(rel_path)
@@ -216,7 +224,7 @@ def ingest_lab(
         except ValueError:
             doc_date = None
 
-    extraction = extract_lab(pdf, subject, rel_path, doc_date)
+    extraction = extract_lab(pdf, subject, rel_path, doc_date, cache_only=cache_only)
 
     # Whose report is this REALLY? The single authoritative rule -- the same one
     # the prescription and radiology paths already use -- NOT check_document()/
@@ -258,6 +266,7 @@ def ingest_lab(
 
     codebook, units = load_codebook(), load_units()
     ignored = load_ignored()
+    ignored_sections = load_ignored_sections()
     resolved, _unmatched = resolve(extraction.passed, codebook)
 
     effective = _collection_date(extraction.patient, doc_date)
@@ -283,7 +292,7 @@ def ingest_lab(
         if (
             analyte is None
             and not r.get("ambiguous")
-            and is_ignored(printed, r.get("section", ""), ignored)
+            and is_ignored(printed, r.get("section", ""), ignored, ignored_sections)
         ):
             continue
 
@@ -574,6 +583,9 @@ def ingest_discharge(
         (document_id,),
     )
 
+    from src.drugs import load_drugs, lookup
+
+    drug_table = load_drugs()
     n_med = 0
     for m in d.medications:
         if json.dumps(m, ensure_ascii=False) in reviewed:
@@ -581,16 +593,23 @@ def ingest_discharge(
         drug = (m.get("drug") or "").strip()
         if not drug:
             continue
+        matched = lookup(drug, drug_table)
+        generic = (
+            " + ".join(matched.generic)
+            if matched and matched.confirmed and matched.generic
+            else None
+        )
         con.execute(
             """INSERT INTO medication_events
-                 (document_id, subject, drug, strength, form, dose, frequency,
+                 (document_id, subject, drug, generic, strength, form, dose, frequency,
                   duration, event, effective, raw_text, entered_by, status,
                   review_reason)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 document_id,
                 actual,
                 drug,
+                generic,
                 m.get("strength"),
                 m.get("form"),
                 m.get("dose"),
@@ -838,6 +857,9 @@ def ingest_prescription(
         (document_id,),
     )
 
+    from src.drugs import load_drugs, lookup
+
+    drug_table = load_drugs()
     n_med = n_uncorroborated = 0
     for m in p.medications:
         if json.dumps(m, ensure_ascii=False) in reviewed:
@@ -846,6 +868,13 @@ def ingest_prescription(
         corroborated = bool(m.get("corroborated"))
         if not corroborated:
             n_uncorroborated += 1
+
+        matched = lookup(drug, drug_table) if drug else None
+        generic = (
+            " + ".join(matched.generic)
+            if matched and matched.confirmed and matched.generic
+            else None
+        )
 
         reason = None
         if not corroborated:
@@ -858,14 +887,15 @@ def ingest_prescription(
 
         con.execute(
             """INSERT INTO medication_events
-                 (document_id, subject, drug, strength, form, dose, frequency,
+                 (document_id, subject, drug, generic, strength, form, dose, frequency,
                   duration, event, effective, raw_text, entered_by, status,
                   review_reason)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 document_id,
                 actual,
                 drug,
+                generic,
                 m.get("strength"),
                 m.get("form"),
                 m.get("dose"),

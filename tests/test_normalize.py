@@ -247,6 +247,28 @@ class TestDroppedAnalytes:
         assert match(printed, codebook, section) is None
         assert is_ignored(printed, section)
 
+    @pytest.mark.parametrize(
+        "printed, section",
+        [
+            ("BRCA1 Exon 11", "COVERAGE OF ANALYZED GENES"),
+            ("Amikacin (MIC)", "Antibiotics"),
+            ("C0 Free Carnitine", "Acylcarnitine analytes"),
+            ("90% Days >= 4 hrs", "Compliance Summary"),
+            ("BCR/ABL1", "FISH Probe"),
+            ("Cellularity", "BONE MARROW ASPIRATION REPORT"),
+            ("ABO Grouping", "Blood Group & Rh Typing (Agglutination by gel/tube technique)"),
+        ],
+    )
+    def test_non_trackable_panel_sections_are_ignored(
+        self, codebook: dict, printed: str, section: str
+    ) -> None:
+        assert match(printed, codebook, section) is None
+        assert is_ignored(printed, section)
+
+    def test_normal_sections_do_not_suppress_unknown_tests(self, codebook: dict) -> None:
+        assert not is_ignored("Some Unknown Blood Marker", "Biochemistry")
+        assert not is_ignored("Some Unknown CBC Marker", "HAEMATOLOGY")
+
 
 class TestPromote:
     """The review UI's 'promote' action installs a reviewed test name into the

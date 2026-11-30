@@ -36,10 +36,57 @@ class TestConversion:
         assert reason is None
         assert got == pytest.approx(expected, rel=0.001)
 
-    @pytest.mark.parametrize("unit", ["mg/dL", "mg/dl", "MG/DL", "mg / dL"])
+    @pytest.mark.parametrize("unit", ["mg/dL", "mg/dl", "MG/DL", "mg / dL", "# mg/dl"])
     def test_unit_spelling_is_irrelevant(self, units: dict, unit: str) -> None:
         got, _canonical, reason = convert("Cholesterol", 170.0, unit, units)
         assert reason is None and got == 170.0
+
+    @pytest.mark.parametrize(
+        "analyte, value, unit, expected",
+        [
+            ("WBC", 7200.0, "cells/cumm", 7200.0),
+            ("WBC", 7200.0, "cells/cu.mm", 7200.0),
+            ("Platelet Count", 215000.0, "Cells /Cmm", 215000.0),
+            ("WBC", 7200.0, "Cells/Cum", 7200.0),
+            ("WBC", 7200.0, "cells/cum\nm", 7200.0),
+            ("WBC", 7200.0, "cells/cum m", 7200.0),
+            ("WBC", 6.8, "Thous/cumm", 6800.0),
+            ("Platelet Count", 215.0, "Thous/\u00b5l", 215000.0),
+            ("Platelet Count", 2.15, "Lakhs/Cum", 215000.0),
+            ("Platelet Count", 215000.0, " # /cu.mm", 215000.0),
+            ("RBC", 5.1, "million/cum", 5.1),
+            ("RBC", 5.1, "Millions/cumm", 5.1),
+            ("Haemoglobin", 13.4, "gm/dl", 13.4),
+            ("Haemoglobin", 13.4, "gm%", 13.4),
+            ("Haemoglobin", 13.4, "# g/dl", 13.4),
+            ("Packed cell volume", 40.0, "# %", 40.0),
+            ("Packed cell volume", 40.0, "%Vol", 40.0),
+            ("TSH", 2.4, "\u00b5U/ml", 2.4),
+            ("Erythrocyte Sedimentation Rate", 12.0, "mm at the end of 1 hour", 12.0),
+        ],
+    )
+    def test_indian_lab_unit_foldings(
+        self, units: dict, analyte: str, value: float, unit: str, expected: float
+    ) -> None:
+        got, _canonical, reason = convert(analyte, value, unit, units)
+        assert reason is None, f"unexpected refusal for {analyte} {unit!r}: {reason}"
+        assert got == pytest.approx(expected, rel=0.001)
+
+    @pytest.mark.parametrize(
+        "analyte, value, unit",
+        [
+            ("T4", 8.0, "ng/dL"),
+            ("Vitamin D", 30.0, "pg/ml"),
+            ("Haemoglobin", 80.0, "%"),
+            ("Creatinine", 1.0, "mg/d!"),
+        ],
+    )
+    def test_ambiguous_or_corrupted_units_still_refuse(
+        self, units: dict, analyte: str, value: float, unit: str
+    ) -> None:
+        got, _canonical, reason = convert(analyte, value, unit, units)
+        assert got is None
+        assert reason and "unknown unit" in reason
 
     def test_matching_unit_passes_through(self, units: dict) -> None:
         got, canonical, reason = convert("HbA1c", 5.2, "%", units)

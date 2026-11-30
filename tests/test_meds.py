@@ -92,9 +92,10 @@ class TestCourseEnds:
         m = Med("UDILIV", None, "300MG", "1-0-1", "X 7. DAYS AF", "2023-02-25", "prescribed", "ok")
         assert course_ends(m) == datetime.date(2023, 3, 4)
 
-    def test_one_month(self) -> None:
+    def test_one_month_does_not_silently_expire(self) -> None:
+        """Chronic refills ('FOR 1 MONTH AP') >14d must NOT auto-expire silently."""
         m = Med("PROHANCE", None, None, "1-1-1", "FOR 1 MONTH AP", "2023-02-25", "prescribed", "ok")
-        assert course_ends(m) == datetime.date(2023, 3, 27)
+        assert course_ends(m) is None
 
     def test_no_duration_stays_open(self) -> None:
         """No stated end means we do NOT know it ended. Keep it, flag it stale."""
@@ -489,13 +490,10 @@ class TestDoctorsDoNotWriteForSevenDays:
         "duration, days",
         [
             ("x 3d", 3),
-            ("x30d", 30),
             ("5 dy", 5),
             ("x 2wk", 14),
             ("1 week", 7),
-            ("3 Months", 90),
             ("X 7. DAYS AF", 7),
-            ("FOR 1 MONTH AP", 30),
         ],
     )
     def test_the_abbreviations_doctors_actually_use(self, duration, days) -> None:
@@ -505,6 +503,26 @@ class TestDoctorsDoNotWriteForSevenDays:
 
         got = course_ends(self.med(duration))
         assert got == datetime.date(2022, 8, 2) + datetime.timedelta(days=days), duration
+
+    @pytest.mark.parametrize(
+        "duration",
+        [
+            "x30d",
+            "3 Months",
+            "FOR 1 MONTH AP",
+            "2 months",
+            "60 D",
+            "1 month(s)",
+            "till 35wks.",
+            "review after 1 month",
+            "follow up in 2 weeks",
+        ],
+    )
+    def test_chronic_refills_and_review_phrases_do_not_silently_expire(self, duration) -> None:
+        """Refill durations >14 days and review/milestone text stay open."""
+        from src.meds import course_ends
+
+        assert course_ends(self.med(duration)) is None
 
     @pytest.mark.parametrize("duration", ["8", "10", "5"])
     def test_a_bare_number_is_not_guessed(self, duration) -> None:
@@ -999,3 +1017,227 @@ class TestApplyDrugDecision:
         con, _add = con
         with pytest.raises(KeyError):
             apply_drug_decision(con, table, 999999, "")
+
+
+class TestDrugMatchingSafetyInvariants:
+    """Clinical safety invariants established by the full-corpus drug matching POC."""
+
+    def test_drugs_json_has_zero_folded_key_collisions(self, table) -> None:
+        from collections import defaultdict
+
+        from src.drugs import _key
+
+        seen: dict[str, list[str]] = defaultdict(list)
+        for k in table:
+            seen[_key(k)].append(k)
+        collisions = {fk: ks for fk, ks in seen.items() if len(ks) > 1}
+        assert collisions == {}, f"Folded-key collisions in data/drugs.json: {collisions}"
+
+    def test_release_modifiers_are_never_dropped(self, table) -> None:
+        """SR/XR/ER formulations must stay distinct from immediate release."""
+        assert molecules("sr pevesca plus", table) == [
+            "Pregabalin",
+            "Methylcobalamin",
+            "Alpha Lipoic Acid",
+            "Pyridoxine",
+            "Folic Acid",
+        ]
+        assert molecules("Glycomet SR", table) == ["Metformin"]
+        assert lookup("Atorva SR", table) is None
+        assert lookup("Telma ER", table) is None
+
+    def test_hyphenated_ocr_and_pack_prefixes_resolve(self, table) -> None:
+        assert molecules("TAB-GB-29 SR", table) == ["Methylcobalamin", "Pregabalin"]
+        assert molecules("TAB-LOSAR 50 MG", table) == ["Losartan"]
+        assert molecules("J. Januvia 50", table) == ["Sitagliptin"]
+        assert molecules("Jab. Glucomme", table) == ["Glimepiride", "Metformin"]
+        assert molecules("P. Fluarix tetra.", table) == [
+            "Influenza vaccine, quadrivalent, split-virion"
+        ]
+        assert molecules("Duolin LD respule & 5ml of N.S.", table) == [
+            "Levosalbutamol",
+            "Ipratropium bromide",
+        ]
+        assert molecules("INJECTION FLUARIX INFLUENZA", table) == [
+            "Influenza vaccine, split-virion"
+        ]
+
+    def test_combo_suffixes_and_multi_drug_lines_never_drop_second_ingredient(self, table) -> None:
+        assert molecules("TAB ROSUVAS CP 10", table) == [
+            "Rosuvastatin",
+            "Aspirin",
+            "Clopidogrel",
+        ]
+        assert molecules("CAP evion LC", table) == ["Vitamin E", "Levocarnitine"]
+        assert molecules("Toba DM eye drops (Tobramycin + Dexamethasone)", table) == [
+            "Tobramycin",
+            "Dexamethasone",
+        ]
+        for unsafe in (
+            "ROSUVAS ZZ 10",
+            "EVION XX",
+            "Q gold m 100",
+            "Duolin -Id",
+            "losar and galvus met",
+            "Calpol/Crocin drops",
+            "Fluarix Tetra/Vaxigrip",
+            "Tab. CCM (Calcium Citrate Malate + Vitamin D3 + Folic Acid)",
+        ):
+            assert lookup(unsafe, table) is None, f"expected refusal for {unsafe!r}"
+
+
+class TestWriteTimeGenericAndReconcileFixes:
+    def test_ingest_populates_generic_for_ok_and_review_rows(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from src import db, ingest
+        from src.extractor import Discharge, Prescription
+        from src.people import Person
+        from src.validator import Verdict
+
+        con = db.connect(str(tmp_path / "t.db"))
+        people = {"Alice Doe": Person(folder="Alice", correspondent="Alice Doe", sex="female")}
+        monkeypatch.setattr("src.people.load_people", lambda: people)
+        monkeypatch.setattr("src.people.shared_name_tokens", lambda: {"doe"})
+        monkeypatch.setattr("src.ingest.source_path", lambda rel: rel)
+        real_open = open
+        monkeypatch.setattr(
+            "builtins.open",
+            lambda path, mode="r", *a, **k: (
+                io.BytesIO(b"%PDF-fake") if "b" in mode else real_open(path, mode, *a, **k)
+            ),
+        )
+
+        monkeypatch.setattr(
+            "src.extractor.extract_prescription",
+            lambda *a, **k: Prescription(
+                person="Alice Doe",
+                source="Alice/2026-01-01 - Rx.pdf",
+                model="test",
+                patient={"name": "Alice Doe"},
+                consultation={"date": "2026-01-01"},
+                medications=[
+                    {"drug": "Atorva", "strength": "40mg", "corroborated": True},
+                    {"drug": "Ecosprin", "strength": "75mg", "corroborated": False},
+                ],
+                doc_verdict=Verdict(ok=True, hard=[], soft=[]),
+                oracle_source="ocr",
+            ),
+        )
+        ingest.ingest_prescription(con, "Alice/2026-01-01 - Rx.pdf", "Alice Doe")
+
+        monkeypatch.setattr(
+            "src.extractor.extract_discharge",
+            lambda *a, **k: Discharge(
+                person="Alice Doe",
+                source="Alice/2026-02-01 - Discharge.pdf",
+                model="test",
+                patient={"name": "Alice Doe"},
+                encounter={"discharged": "2026-02-01", "diagnoses": ["CAD"]},
+                medications=[{"drug": "Tab. Rosuvas CV", "strength": "10mg"}],
+                doc_verdict=Verdict(ok=True, hard=[], soft=[]),
+                text_layer=True,
+            ),
+        )
+        ingest.ingest_discharge(con, "Alice/2026-02-01 - Discharge.pdf", "Alice Doe")
+
+        rows = con.execute(
+            "SELECT drug, generic, status FROM medication_events ORDER BY id"
+        ).fetchall()
+        assert [(r["drug"], r["generic"], r["status"]) for r in rows] == [
+            ("Atorva", "Atorvastatin", "ok"),
+            ("Ecosprin", "Aspirin", "review"),
+            ("Tab. Rosuvas CV", "Rosuvastatin + Clopidogrel", "review"),
+        ]
+
+    def test_reconcile_uses_pre_document_state_and_ignores_human_stops(self, tmp_path) -> None:
+        from src import db, meds
+
+        con = db.connect(str(tmp_path / "t.db"))
+        d1 = db.upsert_document(
+            con,
+            subject="Alice Doe",
+            source_path="rx1.pdf",
+            doc_type="prescription",
+            doc_date="2025-01-01",
+        )
+        d2 = db.upsert_document(
+            con,
+            subject="Alice Doe",
+            source_path="rx2.pdf",
+            doc_type="prescription",
+            doc_date="2026-01-01",
+        )
+        d3 = db.upsert_document(
+            con,
+            subject="Alice Doe",
+            source_path="rx3.pdf",
+            doc_type="prescription",
+            doc_date="2026-06-01",
+        )
+
+        # d1: Atorva 20mg 0-0-1, Ecosprin 75mg 0-1-0
+        # d2: Atorva 40mg 0-0-1 (changed!), Ecosprin 75 mg 0–1–0 (formatted identically after norm!)
+        # plus a human 'stopped' row carrying document_id=d2 that must NOT appear as incoming.
+        # d3: Atorva 40mg repeated later (must NOT hide Atorva 20mg when reconciling d2!).
+        events = [
+            (
+                d1,
+                "Atorva",
+                "Atorvastatin",
+                "20mg",
+                "0-0-1",
+                "prescribed",
+                "2025-01-01",
+                "extractor",
+            ),
+            (d1, "Ecosprin", "Aspirin", "75mg", "0-1-0", "prescribed", "2025-01-01", "extractor"),
+            (
+                d2,
+                "Atorva",
+                "Atorvastatin",
+                "40mg",
+                "0-0-1",
+                "prescribed",
+                "2026-01-01",
+                "extractor",
+            ),
+            (
+                d2,
+                "Ecosprin",
+                "Aspirin",
+                "75 mg",
+                "0\u20131\u20130",
+                "prescribed",
+                "2026-01-01",
+                "extractor",
+            ),
+            (d2, "OldMed", None, None, None, "stopped", "2026-01-01", "human"),
+            (
+                d3,
+                "Atorva",
+                "Atorvastatin",
+                "40mg",
+                "0-0-1",
+                "prescribed",
+                "2026-06-01",
+                "extractor",
+            ),
+        ]
+        for doc_id, drug, generic, strength, freq, ev, eff, by in events:
+            con.execute(
+                """INSERT INTO medication_events
+                     (document_id, subject, drug, generic, strength, frequency,
+                      event, effective, raw_text, entered_by, status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'ok')""",
+                (doc_id, "Alice Doe", drug, generic, strength, freq, ev, eff, drug, by),
+            )
+        con.commit()
+
+        rec = meds.reconcile(con, "Alice Doe", d2)
+        assert rec.started == []
+        assert [(old.drug, new.strength) for old, new in rec.changed] == [("Atorva", "40mg")]
+        assert [m.drug for m in rec.continued] == ["Ecosprin"]
+        assert rec.stopped == []

@@ -59,19 +59,28 @@ def call_with_pdf(
     source: Optional[str] = None,
     doc_type: Optional[str] = None,
     use_cache: bool = True,
-) -> tuple[dict[str, Any], str]:
+    cache_only: bool = False,
+) -> tuple[Any, str]:
     """Run `prompt` against a PDF. Returns (parsed json, model that answered).
 
     When `source` and `doc_type` are given the raw response is cached to
     data/llm/ and reused. Parsing is free and gets rewritten; the LLM call costs
     money and does not. Changing the prompt invalidates the entry, because a
     different question deserves a different answer.
+
+    When `cache_only=True`, a cache miss raises FileNotFoundError instead of
+    invoking the live gateway so offline backfills can never spend quota/money.
     """
     if use_cache and source and doc_type:
         hit = cache.load(source, doc_type, prompt)
         if hit is not None:
             logger.info(f"cache hit: {source} [{doc_type}]")
             return json.loads(_strip_fences(hit["raw"])), str(hit.get("model", "cached"))
+
+    if cache_only:
+        raise FileNotFoundError(
+            f"Cache miss for {source or '<unknown>'} [{doc_type or '?'}] in cache_only mode"
+        )
 
     configure_api_keys()
 

@@ -2,16 +2,26 @@
 secrets/
 data/settings.json
 data/people.json
+data/promoted.json
+data/institutions.json
+data/doctors.json
+data/drug_aliases.json
 data/analytes.json
 data/pii_denylist.txt
 data/health.db
 data/health.db.*
+*.db-wal
+*.db-shm
+*.db-journal
+data/db/
 data/state/
 data/llm/
 plugins/telegram_bot/settings.json
 
-# Licensed LOINC master table -- offline tool input only, ~82MB, never baked.
+# Licensed / large external tables -- offline tool input only, never baked.
 data/loinc.csv
+data/icd10cm.csv
+name-cleanup-prompt.md
 
 # Dev / VCS / caches
 .git/

@@ -37,6 +37,8 @@ def _fold(unit: str) -> str:
     A cubic millimetre IS a microlitre, so they all fold onto one spelling.
     """
     u = (unit or "").strip().lower()
+    # Strip leading abnormal-result flags leaked into printed units ("# mg/dl", "# /cu.mm").
+    u = re.sub(r"^#\s*", "", u)
     u = u.replace("µ", "u").replace("μ", "u")
     # PDF font mangling turns "uL" into Greek lookalikes: "10^3 / μι" is 10^3/uL.
     u = u.replace("ι", "l").replace("Ι", "l").replace("ⅼ", "l")
@@ -47,15 +49,24 @@ def _fold(unit: str) -> str:
     u = re.sub(r"\bmcg\b", "ug", u)
     u = re.sub(r"\s+", "", u)
 
+    # Indian lab unit spellings: "gm/dl", "gm%", "cells/cumm", "Lakhs/Cum", "Thous/ul".
+    u = re.sub(r"(?<![a-z])gm(?=/)", "g", u)
+    u = re.sub(r"^gm%$", "g/dl", u)
+    u = re.sub(r"^cells/", "/", u)
+
     # 1 mm^3 == 1 uL. Fold every spelling of the volume onto "/ul".
     u = re.sub(r"(cumm|cmm|mm3|mm\^3|cubicmm)", "ul", u)
-    u = re.sub(r"(?<![a-z0-9])(million|mill|mil)(?=/)", "mill", u)
-    u = re.sub(r"(?<![a-z0-9])(thousand|thou)(?=/)", "10^3", u)
+    u = re.sub(r"(?<=/)cum$", "ul", u)
+    u = re.sub(r"(?<![a-z0-9])(millions?|mill|mil)(?=/)", "mill", u)
+    u = re.sub(r"(?<![a-z0-9])(thousands?|thous|thou)(?=/)", "10^3", u)
     u = re.sub(r"^x", "", u)
+    u = re.sub(r"^uu/ml$", "uiu/ml", u)
+    u = re.sub(r"^%vol$", "%", u)
 
-    # ESR is printed as "mm/hr", "mm/1st hour", "/1sthour".
+    # ESR is printed as "mm/hr", "mm/1st hour", "/1sthour", "mm at the end of 1 hour".
     u = re.sub(r"^/?(mm)?/?1sthour$", "mm/hr", u)
     u = re.sub(r"^mm/1sthr$", "mm/hr", u)
+    u = re.sub(r"^mmattheendof1hour$", "mm/hr", u)
     return u
 
 

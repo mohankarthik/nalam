@@ -170,3 +170,22 @@ class TestCallWithPdf:
 
         with pytest.raises(RuntimeError, match="All models failed"):
             llm.call_with_pdf("extract lab", b"%PDF-1.4 fake", use_cache=False)
+
+    def test_cache_only_raises_on_miss_without_calling_gateway(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(llm.cache, "load", lambda source, doc_type, prompt: None)
+
+        def _unexpected_complete(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("llm_client.complete must not be called in cache_only mode")
+
+        monkeypatch.setattr(llm.llm_client, "complete", _unexpected_complete)
+
+        with pytest.raises(FileNotFoundError, match="cache_only mode"):
+            llm.call_with_pdf(
+                "extract lab",
+                b"%PDF-1.4",
+                source="Alice Example/Reports/lab.pdf",
+                doc_type="lab",
+                cache_only=True,
+            )

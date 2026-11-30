@@ -18,6 +18,7 @@ import os
 import re
 
 from src.extractor import extract_lab
+from src.ingest import resolve_patient
 from src.people import source_path
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
@@ -63,6 +64,14 @@ def main() -> None:
             print(f"FAILED  {rel}: {e}")
             continue
 
+        _, _, reconciled = resolve_patient(rel, person, ex.patient)
+        passed = ex.passed if reconciled else []
+        quarantined = (
+            ex.quarantined
+            if reconciled
+            else [{**r, "reasons": ex.doc_verdict.hard} for r in ex.passed + ex.quarantined]
+        )
+
         with open(out, "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -74,16 +83,16 @@ def main() -> None:
                     "doc_ok": ex.doc_verdict.ok,
                     "doc_hard": ex.doc_verdict.hard,
                     "doc_soft": ex.doc_verdict.soft,
-                    "passed": ex.passed,
-                    "quarantined": ex.quarantined,
+                    "passed": passed,
+                    "quarantined": quarantined,
                 },
                 f,
                 indent=2,
                 ensure_ascii=False,
             )
         print(
-            f"ok      {rel}  [{ex.model}]  passed={len(ex.passed)} "
-            f"quarantined={len(ex.quarantined)} doc_ok={ex.doc_verdict.ok}"
+            f"ok      {rel}  [{ex.model}]  passed={len(passed)} "
+            f"quarantined={len(quarantined)} doc_ok={ex.doc_verdict.ok}"
         )
 
 

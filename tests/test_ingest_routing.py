@@ -241,6 +241,40 @@ class TestRouting:
         assert result == {"doc_type": "unsupported", "note": "not a PDF"}
         assert "branch" not in stub_extractors  # never even tried to extract
 
+
+def test_run_discharge_skips_document_owned_by_radiology(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document already recorded as doc_type='radiology' that also trips
+    is_discharge() (e.g. a discharge-period scan) must be skipped by
+    run_discharge() so nightly cron never re-runs it or floods review_queue."""
+    import run_extract
+    from src import db
+
+    con = db.connect(str(tmp_path / "t.db"))
+    doc = _doc(tag="Medical/Reports", title="2026-07-18 - Discharge MRI")
+    db.upsert_document(
+        con,
+        subject=doc.correspondent,
+        source_path=doc.rel,
+        doc_type="radiology",
+        doc_date="2026-07-18",
+    )
+    con.commit()
+
+    called: list[str] = []
+    monkeypatch.setattr(run_extract, "collect", lambda: ([doc], []))
+    monkeypatch.setattr(run_extract, "classified_type", lambda rel: None)
+    monkeypatch.setattr(
+        run_extract,
+        "ingest_document",
+        lambda *a, **k: called.append("ingested") or {},
+    )
+
+    run_extract.run_discharge(con)
+    assert called == []
+    assert con.execute("SELECT count(*) FROM review_queue").fetchone()[0] == 0
+
     def test_encrypted_pdf_is_reported_not_dropped(
         self, stub_extractors: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:

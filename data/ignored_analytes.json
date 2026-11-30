@@ -1,5 +1,17 @@
 {
   "_comment": "Analytes deliberately removed from the codebook (echo->radiology, ratios, CPAP device metrics, qualitative urine, imaging buckets). Their printed names + aliases are matched at ingest and dropped silently, so re-extraction never re-floods the review queue. See docs/loinc-coverage-review.md.",
+  "ignored_sections": [
+    "coverage of analyzed genes",
+    "antibiotics",
+    "acylcarnitine",
+    "amino acid",
+    "fish probe",
+    "compliance summary",
+    "bone marrow aspiration",
+    "blood group & rh typing",
+    "uroflow",
+    "flowcytometry"
+  ],
   "ignored": {
     "A:G Ratio": {
       "segment": "LFT",

@@ -51,16 +51,26 @@ FORBIDDEN_PATHS = [
         r"^secrets/",
         r"^data/settings\.json$",
         r"^data/people\.json$",
+        r"^data/promoted\.json$",
+        r"^data/institutions\.json$",
+        r"^data/doctors\.json$",
+        r"^data/drug_aliases\.json$",
+        r"^plugins/telegram_bot/settings\.json$",
         # data/analytes.json is committed since the codebook consolidation: it is
         # LOINC-keyed generic medical knowledge (per-sex ranges, no names/values/
         # paths). It is no longer path-forbidden, but its CONTENT is still scanned
         # against the deny-list below, so a real name landing in it is still caught.
         r"^data/pii_denylist\.txt$",
+        r"^data/loinc\.csv$",
+        r"^data/icd10cm\.csv$",
         r"^data/health\.db",
+        r"\.db-(wal|shm|journal)$",
+        r"^data/db/",
         r"^data/state/",
         r"^data/llm/",
         r"^tests/fixtures/(golden|sheet_errors|extracted|golden_set)",
         r"^NOTES\.local\.md$",
+        r"^name-cleanup-prompt\.md$",
         r"\.bak$",
     )
 ]

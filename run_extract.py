@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 
 from src import cache, db
 from src.drive_sync import collect
@@ -25,10 +26,32 @@ from src.extractor import (
     is_lab,
     is_radiology,
 )
-from src.ingest import ingest_document, ingest_radiology
+from src.ingest import ingest_document
 from src.paperless import Paperless, id_for, ocr_for
 
 logger = logging.getLogger(__name__)
+
+_CLASSIFY_PROMPT_CACHE: tuple[float | None, str] | None = None
+
+
+def _classify_prompt() -> str:
+    """Load and cache the classify prompt by file mtime."""
+    global _CLASSIFY_PROMPT_CACHE
+    try:
+        mtime: float | None = os.path.getmtime(CLASSIFY_CONFIG)
+    except OSError:
+        mtime = None
+    if _CLASSIFY_PROMPT_CACHE is not None and _CLASSIFY_PROMPT_CACHE[0] == mtime:
+        return _CLASSIFY_PROMPT_CACHE[1]
+    with open(CLASSIFY_CONFIG, encoding="utf-8") as f:
+        prompt = json.load(f)["prompt"]
+    _CLASSIFY_PROMPT_CACHE = (mtime, prompt)
+    return prompt
+
+
+def _done_paths(con) -> set[str]:
+    """Every document source_path already owned by any extractor."""
+    return {r["source_path"] for r in con.execute("SELECT source_path FROM documents").fetchall()}
 
 
 def run_discharge(con, limit: int = 0) -> None:
@@ -43,18 +66,13 @@ def run_discharge(con, limit: int = 0) -> None:
         for d in docs
         if d.suffix == ".pdf" and (is_discharge(d) or classified_type(d.rel) == "discharge")
     ]
-    done = {
-        r["source_path"]
-        for r in con.execute(
-            "SELECT source_path FROM documents WHERE doc_type = 'discharge'"
-        ).fetchall()
-    }
+    done = _done_paths(con)
     todo = [d for d in todo if d.rel not in done]
     if limit:
         todo = todo[:limit]
 
     logger.info(f"{len(todo)} discharge summaries to extract")
-    paperless_ids = Paperless().document_id_index()
+    paperless_ids = Paperless().document_id_index() if todo else {}
     for i, d in enumerate(todo, 1):
         try:
             result = ingest_document(
@@ -78,12 +96,13 @@ def run_discharge(con, limit: int = 0) -> None:
 
 def classified_type(rel: str) -> str | None:
     """The cached classification for a document, if we have one. Free."""
-    with open(CLASSIFY_CONFIG, encoding="utf-8") as f:
-        prompt = json.load(f)["prompt"]
-    hit = cache.load(rel, "classify", prompt)
+    hit = cache.load(rel, "classify", _classify_prompt())
     if not hit:
         return None
-    return (hit.get("parsed") or {}).get("doc_type")
+    parsed = hit.get("parsed")
+    if not isinstance(parsed, dict):
+        return None
+    return parsed.get("doc_type")
 
 
 def run_classify(limit: int = 0) -> None:
@@ -111,7 +130,7 @@ def run_classify(limit: int = 0) -> None:
                     # under -- the "prompt" FIELD, not the whole config file. Keying
                     # on the file text made this entry unfindable, so every encrypted
                     # PDF was re-opened (re-downloaded off the rclone mount) each run.
-                    prompt=json.load(open(CLASSIFY_CONFIG, encoding="utf-8"))["prompt"],
+                    prompt=_classify_prompt(),
                     raw=json.dumps(
                         {
                             "doc_type": "encrypted",
@@ -150,20 +169,18 @@ def run_prescriptions(con, limit: int = 0, person: str | None = None) -> None:
     if person:
         todo = [d for d in todo if d.correspondent == person]
 
-    done = {
-        r["source_path"]
-        for r in con.execute(
-            "SELECT source_path FROM documents WHERE doc_type = 'prescription'"
-        ).fetchall()
-    }
+    done = _done_paths(con)
     todo = [d for d in todo if d.rel not in done]
     if limit:
         todo = todo[:limit]
 
     logger.info(f"{len(todo)} prescriptions to extract")
-    paperless = Paperless()
-    ocr = paperless.ocr_index()
-    paperless_ids = paperless.document_id_index()
+    if todo:
+        paperless = Paperless()
+        ocr = paperless.ocr_index()
+        paperless_ids = paperless.document_id_index()
+    else:
+        ocr, paperless_ids = {}, {}
     misfiled = uncorroborated = 0
 
     for i, d in enumerate(todo, 1):
@@ -216,36 +233,35 @@ def run_radiology(con, limit: int = 0, person: str | None = None) -> None:
     if person:
         todo = [d for d in todo if d.correspondent == person]
 
-    done = {
-        r["source_path"]
-        for r in con.execute(
-            "SELECT source_path FROM documents WHERE doc_type = 'radiology'"
-        ).fetchall()
-    }
+    done = _done_paths(con)
     todo = [d for d in todo if d.rel not in done]
     if limit:
         todo = todo[:limit]
 
     logger.info(f"{len(todo)} imaging reports to extract")
-    paperless = Paperless()
-    ocr = paperless.ocr_index()
-    paperless_ids = paperless.document_id_index()
+    if todo:
+        paperless = Paperless()
+        ocr = paperless.ocr_index()
+        paperless_ids = paperless.document_id_index()
+    else:
+        ocr, paperless_ids = {}, {}
     misfiled = unreadable = reports = 0
 
     for i, d in enumerate(todo, 1):
         try:
-            n_reports, bad, moved = ingest_radiology(
+            result = ingest_document(
                 con,
-                d.rel,
-                d.correspondent,
+                d,
                 ocr_text=ocr_for(ocr, d.correspondent, d.rel),
                 paperless_id=id_for(paperless_ids, d.correspondent, d.rel),
-                abs_path=d.path,
             )
         except Exception as e:
             logger.error(f"[{i}/{len(todo)}] {d.rel}: {e}")
             continue
 
+        n_reports = int(result.get("reports", 0))
+        bad = int(result.get("unreadable", 0))
+        moved = result.get("misfiled")
         reports += n_reports
         unreadable += bad
         if moved:
@@ -253,10 +269,12 @@ def run_radiology(con, limit: int = 0, person: str | None = None) -> None:
             logger.warning(
                 f"[{i}/{len(todo)}] MISFILED: {d.rel} names {moved}, not {d.correspondent}"
             )
-        logger.info(
-            f"  [{i}/{len(todo)}] {d.correspondent} | {d.title[:34]} -> "
-            f"{'filed' if n_reports else 'review'}"
+        status_label = (
+            ("filed" if n_reports else "review")
+            if result.get("doc_type") == "radiology"
+            else f"routed as {result.get('doc_type')}"
         )
+        logger.info(f"  [{i}/{len(todo)}] {d.correspondent} | {d.title[:34]} -> {status_label}")
 
     logger.info(
         f"\ndone. {reports} imaging reports filed. "
@@ -366,13 +384,13 @@ def main() -> None:
     if args.person:
         labs = [d for d in labs if d.correspondent == args.person]
 
-    done = {r["source_path"] for r in con.execute("SELECT source_path FROM documents").fetchall()}
+    done = _done_paths(con)
     todo = [d for d in labs if d.rel not in done]
     if args.limit:
         todo = todo[: args.limit]
 
     logger.info(f"{len(labs)} lab PDFs, {len(todo)} to extract")
-    paperless_ids = Paperless().document_id_index()
+    paperless_ids = Paperless().document_id_index() if todo else {}
     for i, d in enumerate(todo, 1):
         try:
             result = ingest_document(

@@ -17,6 +17,8 @@ import datetime
 import io
 import json
 import logging
+import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -30,6 +32,23 @@ logger = logging.getLogger(__name__)
 LAB_CONFIG = "data/configs/lab.json"
 DISCHARGE_CONFIG = "data/configs/discharge.json"
 
+_ROUTING_CACHE: dict[str, tuple[Optional[float], dict[str, Any]]] = {}
+
+
+def _load_routing(path: str) -> dict[str, Any]:
+    """Load and cache a config's `routing` section by file mtime."""
+    try:
+        mtime: Optional[float] = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    cached = _ROUTING_CACHE.get(path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    with open(path, encoding="utf-8") as f:
+        routing = json.load(f).get("routing", {})
+    _ROUTING_CACHE[path] = (mtime, routing)
+    return routing
+
 
 def is_lab(doc: Any) -> bool:
     """Is this a lab report?
@@ -42,10 +61,7 @@ def is_lab(doc: Any) -> bool:
     So: the Reports folder, OR a title that names a test. Keyword matching, not
     classification -- see the limits noted in data/configs/lab.json.
     """
-    import re
-
-    with open(LAB_CONFIG, encoding="utf-8") as f:
-        routing = json.load(f)["routing"]
+    routing = _load_routing(LAB_CONFIG)
 
     if doc.tag in routing["tags"]:
         return True
@@ -59,10 +75,7 @@ def is_discharge(doc: Any) -> bool:
     document type. Most of what is in it are the labs and scans from the stay;
     only a handful are actual summaries.
     """
-    import re
-
-    with open(DISCHARGE_CONFIG, encoding="utf-8") as f:
-        routing = json.load(f)["routing"]
+    routing = _load_routing(DISCHARGE_CONFIG)
     return any(re.search(p, doc.title, re.IGNORECASE) for p in routing["title_patterns"])
 
 
@@ -78,10 +91,7 @@ def is_radiology(doc: Any) -> bool:
     first. Keyword matching, not classification -- classify() reads the page and
     is the content-based backstop for whatever these title patterns miss.
     """
-    import re
-
-    with open(RADIOLOGY_CONFIG, encoding="utf-8") as f:
-        routing = json.load(f).get("routing", {})
+    routing = _load_routing(RADIOLOGY_CONFIG)
     if doc.tag in routing.get("tags", []):
         return True
     return any(re.search(p, doc.title, re.IGNORECASE) for p in routing.get("title_patterns", []))
@@ -119,13 +129,19 @@ def extract_lab(
     source: str,
     expected_date: Optional[datetime.date] = None,
     models: Optional[list[str]] = None,
+    cache_only: bool = False,
 ) -> Extraction:
     with open(LAB_CONFIG, encoding="utf-8") as f:
         config = json.load(f)
 
     text = text_layer(pdf_bytes)
     data, model = call_with_pdf(
-        config["prompt"], pdf_bytes, models=models, source=source, doc_type="lab"
+        config["prompt"],
+        pdf_bytes,
+        models=models,
+        source=source,
+        doc_type="lab",
+        cache_only=cache_only,
     )
 
     patient = data.get("patient") or {}
@@ -147,12 +163,11 @@ def extract_lab(
         doc_verdict=doc_verdict,
     )
 
-    if not doc_verdict.ok:
-        # The document is not who it claims to be. Quarantine everything on it.
-        for r in results:
-            extraction.quarantined.append({**r, "reasons": doc_verdict.hard})
-        return extraction
-
+    # Always validate each result against the text layer independently of
+    # doc_verdict.ok: patient reconciliation (resolve_patient) happens downstream
+    # in ingest_lab(), so neonatal ("B/O <mother>") or re-filed family reports
+    # must retain their corroborated `passed` rows instead of stranding them in
+    # `quarantined` as unverifiable image reads.
     for r in results:
         verdict = validator.check_result(r, text)
         row = {**r, "soft": verdict.soft}

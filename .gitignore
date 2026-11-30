@@ -5,6 +5,9 @@ secrets/
 # The *.example.json files in data/ are the committed schema.
 data/settings.json
 data/people.json
+data/institutions.json
+data/doctors.json
+data/drug_aliases.json
 plugins/telegram_bot/settings.json
 
 # The licensed LOINC master table (data/loinc.csv, ~82MB). Input to the offline
@@ -29,7 +32,12 @@ data/pii_denylist.txt
 # Extracted health records.
 data/health.db
 data/health.db.*
+*.db-wal
+*.db-shm
+*.db-journal
+data/db/
 data/state/
+name-cleanup-prompt.md
 
 # Test fixtures built from real medical records: hand-typed values, raw
 # extractions, adjudicated errors. Real people's health data does NOT go in git.
